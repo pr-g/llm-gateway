@@ -3875,7 +3875,8 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertIn("@supports not selector(::-webkit-scrollbar)", theme_css)
         self.assertIn("--on-accent", theme_css)
         self.assertIn(":focus-visible", theme_css)
-        self.assertIn("overscroll-behavior: contain", admin_css)
+        self.assertIn("overscroll-behavior-x: contain", admin_css)
+        self.assertNotIn("overscroll-behavior: contain", admin_css)
         self.assertIn("scrollbar-gutter: stable", admin_css)
         _, admin_js_headers, admin_js_body = self.gateway.get(
             "/static/admin/admin.js"
@@ -4141,6 +4142,9 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertIn('class="table-scroll table-scroll-daily"', dashboard)
         self.assertIn('class="table-scroll table-scroll-recent"', dashboard)
         self.assertIn("scrollbar-gutter: stable", dashboard_css)
+        self.assertIn("overscroll-behavior-x: contain", dashboard_css)
+        self.assertIn("overflow: auto; max-height: 420px; overscroll-behavior-x: contain;", dashboard_css)
+        self.assertIn("max-height: 250px; overflow-y: auto;", dashboard_css)
         self.assertIn("--popover-shadow", dashboard_css)
         self.assertIn("var(--on-accent)", dashboard_css)
         self.assertIn(".table-scroll-daily { max-height: 240px; }", dashboard_css)

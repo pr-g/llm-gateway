@@ -305,7 +305,7 @@ select, .btn {
 .pie-center .label { color: var(--muted); font-size: 11px; }
 .pie-center .value { color: var(--text); font-size: 17px; font-weight: 700; margin-top: 2px; }
 .dist-list {
-  max-height: 250px; overflow-y: auto; overscroll-behavior: contain;
+  max-height: 250px; overflow-y: auto;
   scrollbar-gutter: stable; padding-right: 4px;
 }
 .dist-row { margin-bottom: 12px; font-size: 12px; }
@@ -321,7 +321,7 @@ tr.clickable { cursor: pointer; }
 tr.clickable:hover td { background: var(--panel-2); }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
 .table-scroll {
-  overflow: auto; max-height: 420px; overscroll-behavior: contain;
+  overflow: auto; max-height: 420px; overscroll-behavior-x: contain;
   scrollbar-gutter: stable;
 }
 .table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
