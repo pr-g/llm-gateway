@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="llm-gateway-language" content="en" />
+  <title data-i18n="docTitle">LLM Gateway 管理中心</title>
+  <script src="/static/shared/bootstrap.js"></script>
+  <link rel="stylesheet" href="/static/shared/theme.css" />
+  <link rel="stylesheet" href="/static/admin/admin.css" />
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="title">
+      <h1 id="pageTitle">LLM Gateway 管理中心</h1>
+      <div class="sub" id="pageSubtitle" data-i18n="loading">加载中…</div>
+    </div>
+    <div class="actions">
+      <button class="btn primary" id="refreshModelsBtn" data-i18n="refreshModels">立即更新模型信息</button>
+      <button class="btn" id="reloadBtn" data-i18n="reload">刷新页面数据</button>
+      <div class="lang-switch" id="langSeg" role="group" aria-label="界面语言">
+        <button type="button" data-lang="zh" class="active">中文</button>
+        <button type="button" data-lang="en">EN</button>
+      </div>
+      <button class="btn icon-btn" id="themeToggle" type="button" aria-label="切换到深色主题" title="切换到深色主题">
+        <svg class="theme-icon theme-icon-moon" viewBox="0 0 20 20" aria-hidden="true">
+          <path d="M16.5 12.2A6.8 6.8 0 0 1 7.8 3.5a7 7 0 1 0 8.7 8.7Z" />
+        </svg>
+        <svg class="theme-icon theme-icon-sun" viewBox="0 0 20 20" aria-hidden="true">
+          <circle cx="10" cy="10" r="3.4" />
+          <path d="M10 2.2v1.6M10 16.2v1.6M2.2 10h1.6M16.2 10h1.6M4.5 4.5l1.1 1.1M14.4 14.4l1.1 1.1M15.5 4.5l-1.1 1.1M5.6 14.4l-1.1 1.1" />
+        </svg>
+      </button>
+    </div>
+  </div>
+  <nav class="nav" id="nav">
+    <a href="/dashboard" data-i18n="nav.dashboard">用量看板</a>
+    <a href="/admin/providers" data-page="providers" data-i18n="nav.providers">Provider / 协议</a>
+    <a href="/admin/models" data-page="models" data-i18n="nav.models">模型目录</a>
+    <a href="/admin/system" data-page="system" data-i18n="nav.system">系统信息</a>
+    <a href="/admin/api-keys" data-page="api-keys" data-i18n="nav.apiKeys">申请 API Key</a>
+  </nav>
+  <div class="banner" id="banner"></div>
+  <div id="app"><div class="card empty" data-i18n="loadingGateway">正在读取网关信息…</div></div>
+  <div class="foot" data-i18n="footer">管理页只展示非敏感配置；密钥、API Key 和额外请求头不会出现在这里。</div>
+</div>
+<script src="/static/admin/i18n.js"></script>
+<script src="/static/admin/admin.js"></script>
+</body>
+</html>

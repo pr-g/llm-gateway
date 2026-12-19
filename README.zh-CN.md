@@ -1,0 +1,358 @@
+# LLM Gateway
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+[![CI](https://github.com/pr-g/llm-gateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pr-g/llm-gateway/actions/workflows/ci.yml)
+
+本地统一大模型网关，面向 Codex、Claude Code 以及其他 OpenAI Responses、Anthropic
+Messages、Chat Completions 客户端。默认监听 `http://127.0.0.1:8787`，提供 Provider
+路由、协议转换、模型发现、用量与费用统计、配额告警、访问控制和本地看板。仅依赖 Python 3
+标准库。
+
+![LLM Gateway 用量看板（演示数据）](docs/dashboard.zh-CN.png)
+
+*完整页面截图（演示数据）。右上角 `中文 / EN` 可切换界面语言。*
+
+## 架构
+
+```text
+Codex / Claude Code / 其他客户端
+                │
+                ▼
+llm-gateway (127.0.0.1:8787)
+  ├─ <provider>/<model> 路由与协议转换
+  ├─ 模型发现、元数据缓存与 Codex 目录
+  ├─ 用量/费用统计、配额、统计 API、看板
+  ├─ 访问控制与 API Key 管理
+  └─ 配置的 Provider ──▶ 官方 API 或本地适配服务
+```
+
+客户端只连接本网关；Provider 与模型通过 `~/.config/llm-gateway/config.json` 关联，
+不写死在网关代码中。模型标识统一为 `<provider>/<model>`，例如
+`deepseek/deepseek-v4.1-flash`。
+
+### 项目结构
+
+```text
+gateway.py                  可执行入口
+llm_gateway/
+  api/                      健康检查、模型、管理与统计响应构建
+  catalog.py                上游模型发现、缓存与 Codex 目录
+  cli.py                    参数解析、启动与模型同步
+  config.py                 配置加载、访问令牌与动态 API Key
+  pricing.py                费用估算
+  protocols/                工具绑定、Chat 转换与 SSE 流式转换
+  providers.py              Provider 定义与解析
+  proxy.py                  上游转发与用量记录
+  routing.py                模型匹配、命名空间与协议决策
+  runtime.py                日志与访问控制
+  server.py                 HTTP 生命周期、鉴权与请求分发
+  stats/                    指标解析、配额、SQLite 存储与统计查询
+  web_assets.py             页面渲染与静态资源解析
+web/
+  pages/                    看板与管理页 HTML 骨架
+  static/                   公共主题/启动脚本与各页面 CSS、JS、i18n
+vendor/                     第三方浏览器依赖
+tests/                      单元与集成测试
+install.sh                  安装与重新部署脚本
+llm-gateway-service         服务控制与运维命令
+```
+
+`llm_gateway/` 按职责分层：配置与路由不依赖 HTTP 处理，协议转换集中在 `protocols/`，
+存储、配额评估与统计分析集中在 `stats/`。
+
+## 功能
+
+- **统一出口**：每个客户端只配置一个指向本网关的 Provider；新增或移除上游只改网关配置。
+- **可配置 Provider**：按前缀路由，独立配置端点、认证、原生协议、模型目录来源和兼容
+  Adapter。
+- **多协议路由**：支持 `/v1/responses`、`/v1/messages` 与 `/v1/chat/completions`；
+  同协议透传，跨协议仅在显式启用 Adapter 时转换。
+- **Responses 兼容适配**：`responses_via_chat_v1` 可将 Responses 请求转换为 Chat
+  Completions，支持流式、工具、图片、usage；配置 `profile: "deepseek"` 时包含
+  DeepSeek 推理字段映射。
+- **模型元数据以上游为准**：模型集合、上下文窗口、模态、最大输出和推理档位来自上游
+  `catalog_url` 或 `/v1/models` 并本地缓存；静态 `models` 仅作兜底。
+- **用量与费用统计**：记录 Provider、模型、路由、客户端、用户标签、Request ID、状态码、
+  耗时、TTFT、协议结果、Token 构成与估算费用，不保存 Prompt 和回复原文。
+- **本地看板与管理页**：用量 KPI、配额进度、趋势、模型占比、每日明细、最近调用、模型
+  目录、Provider 状态与 API Key 自助申请。
+- **配额控制**：支持全局、Provider、模型维度的日/月限额，可按 Tokens、请求数或费用
+  设置 `warn` 或 `block`。
+- **180 天滚动保留**：SQLite WAL 存储并自动清理，日志轮转，无第三方依赖。
+
+## 路由
+
+| 路径 | 用途 |
+| --- | --- |
+| `POST /v1/responses` | 原生 Responses 透传，或显式 `responses_via_chat_v1` 转换 |
+| `POST /v1/messages` | 转发 Anthropic Messages |
+| `POST /v1/chat/completions` | 转发 OpenAI Chat Completions |
+| `GET /v1/models` | 聚合后的 `<provider>/<model>` 列表 |
+| `GET /v1/model_catalog.json` | 聚合后的 Codex 模型目录 |
+| `POST /api/models/refresh` | 刷新运行中网关的模型目录 |
+| `GET /api/stats/*` | 汇总、趋势、模型、每日明细、最近调用、配额、存储 API |
+| `GET /api/admin/overview` | 管理页使用的非敏感配置 |
+| `GET /dashboard` | 内置用量与配额看板（同 `/`） |
+| `GET /admin/providers` | Provider 协议、端点、覆盖规则与 Adapter |
+| `GET /admin/models` | 统一模型目录与生效单价 |
+| `GET /admin/system` | 监听、缓存、存储与配置路径 |
+| `GET /admin/api-keys` | API Key 自助申请页（兼容 `/token`） |
+| `GET /health` | 健康检查与已配置 Provider 列表 |
+
+协议解析顺序：
+
+```text
+支持原生协议 -> 直接透传
+否则存在显式启用的 Adapter -> 转换后转发
+否则 -> 400 unsupported_protocol
+```
+
+新配置应显式声明 `protocols`；单个模型可用 `model_protocols` 覆盖。旧的
+`responses_mode` 仅作兼容。
+
+## 快速开始
+
+```bash
+git clone https://github.com/pr-g/llm-gateway.git
+bash llm-gateway/install.sh
+llm-gateway-service status
+llm-gateway-service ui
+```
+
+`install.sh` 支持 macOS LaunchAgent 和 Linux systemd user service。它会将程序安装到
+`~/.local/share/llm-gateway/`，缺少配置时从 `config.example.json` 创建
+`~/.config/llm-gateway/config.json`，并将 `llm-gateway-service` 链接到 `~/.local/bin/`。
+
+默认路径：
+
+- 配置与可选密钥环境文件：`~/.config/llm-gateway/`（`config.json`、`env`）
+- 程序、服务脚本、日志、统计库与模型缓存：`~/.local/share/llm-gateway/`、
+  `~/.local/state/llm-gateway/`
+- Codex 模型目录：`~/.codex/models.llm.json`
+
+不启动服务，检查生效配置：
+
+```bash
+python3 gateway.py --config ~/.config/llm-gateway/config.json --check
+```
+
+### 界面语言
+
+通过顶层 `language` 配置默认语言：
+
+```json
+{
+  "language": "en"
+}
+```
+
+支持 `en` / `en-US` 与 `zh` / `zh-CN`，默认值为 `en`；非法值会回退到 `en` 并输出警告。
+看板与管理页右上角也提供 `中文 / EN` 切换。手动选择会写入浏览器本地存储，并在该浏览器中
+覆盖配置的默认值。
+
+## Provider 配置
+
+在 `~/.config/llm-gateway/config.json` 的 `providers` 中添加上游；完整起点见
+`config.example.json`。最小 DeepSeek 示例：
+
+```json
+{
+  "language": "en",
+  "default_provider": "deepseek",
+  "providers": [
+    {
+      "id": "deepseek",
+      "display_name": "DeepSeek",
+      "type": "http",
+      "prefix": "deepseek/",
+      "strip_prefix": true,
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "base_url": "https://api.deepseek.com",
+      "protocols": {
+        "chat_completions": {},
+        "messages": {
+          "endpoint": "https://api.deepseek.com/anthropic/v1/messages"
+        }
+      },
+      "adapters": {
+        "responses_via_chat_v1": {"profile": "deepseek"}
+      },
+      "endpoints": {
+        "chat_completions": "https://api.deepseek.com/chat/completions",
+        "models": "https://api.deepseek.com/models"
+      }
+    }
+  ]
+}
+```
+
+关键字段：
+
+- `base_url` / `endpoints`：上游基础地址与可选的分路由 URL 覆盖。
+- `protocols` / `model_protocols`：原生协议声明与单模型覆盖。
+- `adapters`：显式兼容转换，例如 `responses_via_chat_v1`。
+- `api_key_env`：从环境变量或 `~/.config/llm-gateway/env` 读取密钥。
+- `catalog_url` / `models_url`：动态模型发现；优先 `catalog_url`，其次 `models_url` 或
+  `/v1/models`。所有发现失败时才使用静态 `models`。
+- `enabled`：设为 `false` 可临时禁用 Provider。
+- 顶层可选项：`model_aliases`、`excluded_models`、`model_cache_path`、
+  `catalog_refresh_interval_sec`（默认 300 秒）、`hide_legacy_model_names`。
+
+模型发现结果按 Provider 缓存在 `model_cache_path`，刷新支持 `ETag` 与 `Last-Modified`，
+刷新失败时保留上次成功快照。运行 `llm-gateway-service sync-models` 可立即刷新；Codex
+看到新模型前通常还需重启 app-server 或重开客户端。
+
+## 费用、配额与存储
+
+### 费用估算
+
+计价配置位于 `stats.pricing`：
+
+- `models`：每百万 Token 单价，可按 `<provider>/<model>`、裸模型名或通配符配置，支持
+  `tiers` 与 `currency`。
+- `adapters`：Provider 级计费策略；示例中 DeepSeek 使用 `deepseek_weekday_peak`。
+- 查找优先级依次为精确 Provider/模型、Provider 通配、裸模型名与全局兜底。
+
+修改单价后执行 `llm-gateway-service reprice-stats` 可重算保留期内历史费用；与 DeepSeek
+官方账单核对时请使用 `provider=deepseek` 筛选。
+
+### 配额
+
+在 `stats.quota.rules` 中配置日/月限额：
+
+```json
+{
+  "stats": {
+    "quota": {
+      "warn_ratio": 0.8,
+      "rules": [
+        {
+          "id": "global-monthly-tokens",
+          "scope": "global",
+          "target": "*",
+          "action": "warn",
+          "monthly": {"tokens": 4000000000}
+        }
+      ]
+    }
+  }
+}
+```
+
+作用域支持 `global`、`provider`、`model`；指标支持 `tokens`、`requests`、`cost`。
+`action: "warn"` 仅告警并返回配额响应头；`action: "block"` 超限时直接返回 HTTP 429，
+不转发上游。配额状态可在看板查看，也可通过 `GET /api/stats/quotas` 获取。
+
+### 存储与日志
+
+- 统计库位于 `~/.local/state/llm-gateway/usage.db`（SQLite WAL），默认保留 180 天。
+- 只存储请求元数据与 Token/费用，不存储 Prompt、回复原文、明文 API Key 或密钥。
+- 日志由进程内轮转（默认 `10 MB` × `5`），查询串中的 `token` 会自动脱敏。
+- `GET /api/stats/storage` 与看板页脚显示行数、保留窗口和磁盘占用。
+
+## 看板与管理页
+
+打开 `http://127.0.0.1:8787/dashboard`，或执行 `llm-gateway-service ui`。看板包含 KPI
+环比、月度配额概览、月末预测、Tokens/费用趋势、耗时/TTFT/成功率/缓存命中趋势、每日明细、
+模型占比和分页最近调用；每 60 秒自动刷新，并支持浅色/深色主题。
+
+管理页：
+
+- `/admin/providers`：Provider 协议、端点、模型覆盖与 Adapter。
+- `/admin/models`：统一目录、模型能力、生效单价与手动刷新。
+- `/admin/system`：监听、配置、缓存与统计存储。
+- `/admin/api-keys`（兼容 `/token`）：申请 API Key，并查看 Codex、Claude Code、cURL 示例。
+
+统计 API：
+
+| 路径 | 主要参数 |
+| --- | --- |
+| `GET /api/stats/summary` | `range` 或 `from`/`to`；`provider`、`model`、`token_label` |
+| `GET /api/stats/timeseries` | `granularity`、`metric`、`group_by`、筛选条件 |
+| `GET /api/stats/models` | `range` 或 `from`/`to`；筛选条件 |
+| `GET /api/stats/daily` | `range` 或 `from`/`to`；筛选条件 |
+| `GET /api/stats/recent` | `limit`、`offset`、日期、`result`、`request_id` |
+| `GET /api/stats/quotas` | 配额规则、当前用量、告警与预测 |
+| `GET /api/stats/storage` | 行数、保留窗口与磁盘占用 |
+
+## 局域网访问与 API Key
+
+网关默认只监听 `127.0.0.1`。需要其他电脑访问时，将 `listen.host` 改为 `0.0.0.0`，并配置
+`access.allowed_ips` 与 `access.user_tokens`；示例见 `config.example.json`。
+
+- `access.allowed_ips` 为 CIDR 白名单，回环地址始终允许。
+- 看板、`/admin/*`、统计、健康检查、模型列表等只读 GET 页面/接口对白名单内客户端开放。
+- 配置 `access.user_tokens` 后，模型调用与管理 POST（含 `/api/models/refresh`）均需
+  API Key，本机回环也不例外。
+- `/admin/api-keys` 与 `POST /api/access/apply` 允许白名单内客户端自助申请 Key；
+  `access.apply_enabled: false` 可关闭申请。
+- 支持 `Authorization: Bearer <token>`、`x-api-key: <token>`、`?token=<token>` 或
+  Cookie。动态 Key 以 SHA-256 哈希存储在
+  `~/.local/state/llm-gateway/access-tokens.json`（权限 `0600`）；统计库只记录标签。
+
+## 客户端接入
+
+Codex（`~/.codex/config.toml`）：
+
+```toml
+model = "deepseek/deepseek-v4.1-flash"
+model_reasoning_effort = "max"
+model_provider = "llm"
+model_catalog_json = ""
+
+[model_providers.llm]
+name = "LLM Gateway"
+base_url = "http://127.0.0.1:8787/v1"
+model_catalog_url = "http://127.0.0.1:8787/v1/model_catalog.json"
+env_key = "LLM_GATEWAY_API_KEY"
+wire_api = "responses"
+stream_max_retries = 100
+```
+
+本机 Token 写入 `~/.codex/.env` 的 `LLM_GATEWAY_API_KEY=<token>`，不要写入
+`config.toml`；远程机器将地址改为 `http://<gateway-ip>:8787`，并使用
+`/admin/api-keys` 申请的 API Key。
+
+Claude Code：
+
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
+export ANTHROPIC_AUTH_TOKEN="<local token>"
+export ANTHROPIC_MODEL="deepseek/deepseek-v4.1-flash"
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS="1000000"
+export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT="1"
+```
+
+## 运维命令
+
+```bash
+llm-gateway-service status         # 健康检查
+llm-gateway-service logs           # 实时日志
+llm-gateway-service restart        # 重启服务
+llm-gateway-service deploy         # 同步仓库最新代码并重启
+llm-gateway-service sync-models    # 刷新模型目录
+llm-gateway-service prune-stats    # 清理超过保留期的统计
+llm-gateway-service reprice-stats  # 按当前单价重算历史费用
+llm-gateway-service ui             # 打开看板
+```
+
+## 开发
+
+测试仅依赖 Python 3.12 标准库：
+
+```bash
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
+
+GitHub Actions 在 Pull Request 和推送到 `main` 时运行同一套测试；推送 `v*` 标签会创建
+GitHub Release，附带 `llm-gateway-<version>.tar.gz` 与 `.sha256` 校验文件。
+
+## 安全
+
+- 除非需要局域网访问，否则保持默认回环监听；对外暴露时同时配置 `allowed_ips` 和强
+  `user_tokens`。
+- 上游密钥放在环境变量或 `~/.config/llm-gateway/env`（`chmod 600`），不要提交到仓库。
+- 不要把网关 API Key 写入可能被提交的客户端配置文件。
+- 统计与日志不包含 Prompt/回复正文、明文 Key 或密钥；访问日志会脱敏含 `token` 的查询串。
+- 看板响应带 `Referrer-Policy: no-referrer`。

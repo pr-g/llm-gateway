@@ -1,0 +1,380 @@
+# LLM Gateway
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+[![CI](https://github.com/pr-g/llm-gateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pr-g/llm-gateway/actions/workflows/ci.yml)
+
+LLM Gateway is a local unified LLM endpoint for Codex, Claude Code, and other OpenAI
+Responses, Anthropic Messages, or Chat Completions clients. It listens on
+`http://127.0.0.1:8787` by default and provides provider routing, protocol conversion,
+model discovery, token/cost accounting, quotas, access control, and a local dashboard.
+It uses only the Python 3 standard library.
+
+![LLM Gateway dashboard with demo data](docs/dashboard.png)
+
+*Full-page dashboard (demo data). Use the top-right `中文 / EN` switch to change the UI
+language.*
+
+## Architecture
+
+```text
+Codex / Claude Code / other clients
+                │
+                ▼
+llm-gateway (127.0.0.1:8787)
+  ├─ <provider>/<model> routing and protocol conversion
+  ├─ model discovery, metadata cache, and Codex catalog
+  ├─ usage/cost accounting, quotas, stats API, dashboard
+  ├─ access control and API key management
+  └─ configured providers ──▶ official APIs or local adapters
+```
+
+Clients connect only to this gateway. Providers and models are attached through
+`~/.config/llm-gateway/config.json`, not hardcoded in the gateway. Model identifiers are
+canonical `<provider>/<model>` names such as `deepseek/deepseek-v4.1-flash`.
+
+### Project Structure
+
+```text
+gateway.py                  executable entry point
+llm_gateway/
+  api/                      health, models, admin, and stats payload builders
+  catalog.py                upstream model discovery, cache, and Codex catalog
+  cli.py                    CLI arguments, startup, and model sync
+  config.py                 config loading, access tokens, and dynamic API keys
+  pricing.py                cost estimation
+  protocols/                tool bindings, Chat conversion, and SSE streaming
+  providers.py              provider definitions and parsing
+  proxy.py                  upstream forwarding and usage recording
+  routing.py                model matching, namespacing, and protocol decisions
+  runtime.py                logging and access controls
+  server.py                 HTTP lifecycle, authentication, and dispatch
+  stats/                    metrics, quotas, SQLite store, and analytics queries
+  web_assets.py             HTML rendering and static asset resolution
+web/
+  pages/                    dashboard and admin HTML shells
+  static/                   shared theme/bootstrap plus page CSS, JS, and i18n
+vendor/                     vendored browser libraries
+tests/                      unit and integration tests
+install.sh                  installer and redeploy script
+llm-gateway-service         service control and operations
+```
+
+The `llm_gateway/` package is layered by responsibility: configuration and routing stay
+independent of HTTP handling, protocol conversion lives under `protocols/`, and storage,
+quota evaluation, and analytics live under `stats/`.
+
+## Features
+
+- **One egress endpoint**: configure one provider in each client; add or remove upstreams
+  only in LLM Gateway.
+- **Configurable providers**: route by prefix and configure endpoints, authentication,
+  native protocols, model catalog sources, and compatibility adapters independently.
+- **Multi-protocol routing**: `/v1/responses`, `/v1/messages`, and `/v1/chat/completions`
+  are supported. Same-protocol requests pass through; cross-protocol conversion happens
+  only when an adapter is explicitly enabled.
+- **Responses compatibility adapter**: `responses_via_chat_v1` converts Responses requests
+  to Chat Completions for Codex-compatible workflows, including streaming, tools, images,
+  usage, and DeepSeek reasoning fields when `profile: "deepseek"` is set.
+- **Upstream-driven model metadata**: model lists, context windows, modalities, maximum
+  output, and reasoning levels come from upstream `catalog_url` or `/v1/models` and are
+  cached locally. Static `models` is fallback only.
+- **Usage and cost accounting**: records provider, model, route, client, user label,
+  request ID, status, latency, TTFT, protocol outcome, token breakdown, and estimated cost.
+  Prompts and responses are never stored.
+- **Local dashboard and admin pages**: usage KPIs, quota progress, trends, model share,
+  daily details, recent calls, model catalog, provider status, and API key self-service.
+- **Quotas**: daily/monthly limits by global, provider, or model scope using tokens,
+  requests, or cost, with `warn` or `block` actions.
+- **180-day retention**: SQLite WAL storage with automatic cleanup, rotating logs, and
+  no third-party dependencies.
+
+## Routing
+
+| Route | Purpose |
+| --- | --- |
+| `POST /v1/responses` | Native Responses pass-through or explicit `responses_via_chat_v1` conversion |
+| `POST /v1/messages` | Anthropic Messages forwarding |
+| `POST /v1/chat/completions` | OpenAI Chat Completions forwarding |
+| `GET /v1/models` | Aggregated canonical `<provider>/<model>` list |
+| `GET /v1/model_catalog.json` | Aggregated Codex model catalog |
+| `POST /api/models/refresh` | Refresh the running gateway's model catalog |
+| `GET /api/stats/*` | Summary, trends, models, daily data, recent calls, quotas, storage |
+| `GET /api/admin/overview` | Non-sensitive data for admin pages |
+| `GET /dashboard` | Built-in usage and quota dashboard (same as `/`) |
+| `GET /admin/providers` | Provider protocols, endpoints, overrides, and adapters |
+| `GET /admin/models` | Unified model catalog and effective pricing |
+| `GET /admin/system` | Listen settings, cache, storage, and config paths |
+| `GET /admin/api-keys` | API key self-service page (alias: `/token`) |
+| `GET /health` | Health check and configured provider list |
+
+Protocol resolution order:
+
+```text
+native protocol supported -> pass through
+else explicitly enabled adapter -> convert and forward
+else -> 400 unsupported_protocol
+```
+
+Configured providers should declare `protocols` explicitly. Use `model_protocols` for
+per-model overrides. Legacy `responses_mode` is accepted for compatibility.
+
+## Quick Start
+
+```bash
+git clone https://github.com/pr-g/llm-gateway.git
+bash llm-gateway/install.sh
+llm-gateway-service status
+llm-gateway-service ui
+```
+
+`install.sh` supports macOS LaunchAgent and Linux systemd user services. It copies the
+application to `~/.local/share/llm-gateway/`, creates `~/.config/llm-gateway/config.json`
+from `config.example.json` if missing, and links `llm-gateway-service` into `~/.local/bin/`.
+
+Default paths:
+
+- Config and optional secrets env: `~/.config/llm-gateway/` (`config.json`, `env`)
+- Code, service wrapper, logs, stats DB, and model cache: `~/.local/share/llm-gateway/`
+  and `~/.local/state/llm-gateway/`
+- Codex catalog: `~/.codex/models.llm.json`
+
+Check effective configuration without starting the service:
+
+```bash
+python3 gateway.py --config ~/.config/llm-gateway/config.json --check
+```
+
+### UI language
+
+Set the default UI language with the top-level `language` field:
+
+```json
+{
+  "language": "en"
+}
+```
+
+Accepted values are `en` / `en-US` and `zh` / `zh-CN`; the default is `en`. Invalid values
+fall back to `en` with a warning. The dashboard and admin pages also provide a top-right
+`中文 / EN` switch. A manual switch is saved in browser local storage and overrides the
+configured default for that browser.
+
+## Provider Configuration
+
+Add upstreams under `providers` in `~/.config/llm-gateway/config.json`. See
+`config.example.json` for a complete starting point. Minimal DeepSeek provider example:
+
+```json
+{
+  "language": "en",
+  "default_provider": "deepseek",
+  "providers": [
+    {
+      "id": "deepseek",
+      "display_name": "DeepSeek",
+      "type": "http",
+      "prefix": "deepseek/",
+      "strip_prefix": true,
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "base_url": "https://api.deepseek.com",
+      "protocols": {
+        "chat_completions": {},
+        "messages": {
+          "endpoint": "https://api.deepseek.com/anthropic/v1/messages"
+        }
+      },
+      "adapters": {
+        "responses_via_chat_v1": {"profile": "deepseek"}
+      },
+      "endpoints": {
+        "chat_completions": "https://api.deepseek.com/chat/completions",
+        "models": "https://api.deepseek.com/models"
+      }
+    }
+  ]
+}
+```
+
+Key fields:
+
+- `base_url` / `endpoints`: upstream base URL and optional per-route URL overrides.
+- `protocols` / `model_protocols`: native protocol support and per-model overrides.
+- `adapters`: explicit compatibility conversions such as `responses_via_chat_v1`.
+- `api_key_env`: reads an environment variable or an entry from `~/.config/llm-gateway/env`.
+- `catalog_url` / `models_url`: dynamic model discovery; `catalog_url` is preferred, then
+  `models_url` or `/v1/models`. `models` is used only if all discovery fails.
+- `enabled`: set to `false` to temporarily disable a provider.
+- Top-level `model_aliases`, `excluded_models`, `model_cache_path`,
+  `catalog_refresh_interval_sec` (default 300 seconds), and `hide_legacy_model_names`.
+
+Model discovery is cached per provider at `model_cache_path`. Refresh supports `ETag` and
+`Last-Modified`; failed refreshes keep the last successful snapshot. Run
+`llm-gateway-service sync-models` to refresh immediately, then restart the Codex app-server
+or reopen the client when new models need to appear.
+
+## Cost, Quotas, and Storage
+
+### Cost estimation
+
+Pricing lives under `stats.pricing`:
+
+- `models`: price per million tokens, keyed by `<provider>/<model>`, bare model name, or
+  wildcard; supports `tiers` and `currency`.
+- `adapters`: provider-specific billing logic. The example uses `deepseek_weekday_peak`
+  for weekday peak pricing.
+- Lookup prefers exact provider/model, then provider wildcards, bare model names, and
+  global fallbacks.
+
+After changing prices, recalculate retained history with `llm-gateway-service reprice-stats`.
+Filter by `provider=deepseek` when reconciling against DeepSeek's official bill.
+
+### Quotas
+
+Configure daily or monthly limits under `stats.quota.rules`:
+
+```json
+{
+  "stats": {
+    "quota": {
+      "warn_ratio": 0.8,
+      "rules": [
+        {
+          "id": "global-monthly-tokens",
+          "scope": "global",
+          "target": "*",
+          "action": "warn",
+          "monthly": {"tokens": 4000000000}
+        }
+      ]
+    }
+  }
+}
+```
+
+Scopes are `global`, `provider`, and `model`; metrics are `tokens`, `requests`, and
+`cost`. `action: "warn"` alerts and adds quota headers; `action: "block"` returns HTTP 429
+without forwarding upstream. Quota state is shown in the dashboard and returned by
+`GET /api/stats/quotas`.
+
+### Storage and logs
+
+- Usage is stored in `~/.local/state/llm-gateway/usage.db` (SQLite WAL), retained for 180
+  days by default.
+- Only request metadata and token/cost data are stored; prompts, responses, plaintext API
+  keys, and secrets are not.
+- Logs rotate in-process (`10 MB` × `5` by default). Query-string `token` values are
+  redacted.
+- `GET /api/stats/storage` and the dashboard footer show row count, retention, and disk use.
+
+## Dashboard and Admin
+
+Open `http://127.0.0.1:8787/dashboard` or run `llm-gateway-service ui`. The dashboard
+includes KPI comparisons, monthly quota overview, month-end forecast, token/cost trends,
+latency/TTFT/success/cache trends, daily details, model share, and paginated recent calls.
+It refreshes every 60 seconds and supports light/dark themes.
+
+Management pages:
+
+- `/admin/providers`: provider protocols, endpoints, model overrides, and adapters.
+- `/admin/models`: unified catalog, capabilities, effective prices, and manual refresh.
+- `/admin/system`: listen settings, config, cache, and stats storage.
+- `/admin/api-keys` (alias `/token`): request an API key and view Codex, Claude Code, and
+  cURL examples.
+
+Stats API:
+
+| Endpoint | Main parameters |
+| --- | --- |
+| `GET /api/stats/summary` | `range` or `from`/`to`; `provider`, `model`, `token_label` |
+| `GET /api/stats/timeseries` | `granularity`, `metric`, `group_by`, filters |
+| `GET /api/stats/models` | `range` or `from`/`to`; filters |
+| `GET /api/stats/daily` | `range` or `from`/`to`; filters |
+| `GET /api/stats/recent` | `limit`, `offset`, date filters, `result`, `request_id` |
+| `GET /api/stats/quotas` | Quota rules, current usage, alerts, forecast |
+| `GET /api/stats/storage` | Row count, retention, disk usage |
+
+## LAN Access and API Keys
+
+The gateway binds to `127.0.0.1` by default. For access from other computers, set
+`listen.host` to `0.0.0.0` and configure `access.allowed_ips` and `access.user_tokens`.
+An example is included in `config.example.json`.
+
+- `access.allowed_ips` is a CIDR allowlist; loopback is always allowed.
+- Read-only GET pages and APIs (dashboard, `/admin/*`, stats, health, model lists) are open
+  to allowlisted clients.
+- Model calls and admin POST operations (including `/api/models/refresh`) require an API
+  key when `access.user_tokens` is configured, including from loopback.
+- `/admin/api-keys` and `POST /api/access/apply` allow allowlisted clients to request a
+  key. Set `access.apply_enabled: false` to disable self-service creation.
+- Accepted credentials: `Authorization: Bearer <token>`, `x-api-key: <token>`,
+  `?token=<token>`, or the gateway cookie. Dynamic keys are stored as SHA-256 hashes in
+  `~/.local/state/llm-gateway/access-tokens.json` (mode `0600`); stats store only the label.
+
+## Client Integration
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+model = "deepseek/deepseek-v4.1-flash"
+model_reasoning_effort = "max"
+model_provider = "llm"
+model_catalog_json = ""
+
+[model_providers.llm]
+name = "LLM Gateway"
+base_url = "http://127.0.0.1:8787/v1"
+model_catalog_url = "http://127.0.0.1:8787/v1/model_catalog.json"
+env_key = "LLM_GATEWAY_API_KEY"
+wire_api = "responses"
+stream_max_retries = 100
+```
+
+Put the local token in `~/.codex/.env` as `LLM_GATEWAY_API_KEY=<token>` rather than in
+`config.toml`. For remote machines, use `http://<gateway-ip>:8787` and an API key from
+`/admin/api-keys`.
+
+Claude Code:
+
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
+export ANTHROPIC_AUTH_TOKEN="<local token>"
+export ANTHROPIC_MODEL="deepseek/deepseek-v4.1-flash"
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS="1000000"
+export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT="1"
+```
+
+## Operations
+
+```bash
+llm-gateway-service status         # health check
+llm-gateway-service logs           # follow logs
+llm-gateway-service restart        # restart service
+llm-gateway-service deploy         # sync latest repo code and restart
+llm-gateway-service sync-models    # refresh model catalog
+llm-gateway-service prune-stats    # remove stats beyond retention
+llm-gateway-service reprice-stats  # recalculate retained historical cost
+llm-gateway-service ui             # open dashboard
+```
+
+## Development
+
+Tests require only Python 3.12 and the standard library:
+
+```bash
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
+
+GitHub Actions runs the tests on pull requests and pushes to `main`. Pushing a `v*` tag
+creates a GitHub Release with `llm-gateway-<version>.tar.gz` and a `.sha256` checksum.
+
+## Security
+
+- Keep the default loopback binding unless LAN access is needed; when exposing the
+  service, configure both `allowed_ips` and strong `user_tokens`.
+- Store upstream credentials in environment variables or `~/.config/llm-gateway/env`
+  (`chmod 600`); never commit them.
+- Do not put gateway API keys in client config files that may be committed.
+- Stats and logs omit prompt/response bodies, plaintext keys, and secrets; token-bearing
+  query strings are redacted in access logs.
+- Dashboard responses include `Referrer-Policy: no-referrer`.

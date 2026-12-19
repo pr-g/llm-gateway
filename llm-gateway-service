@@ -1,0 +1,130 @@
+#!/bin/bash
+set -euo pipefail
+
+LABEL="com.llm.gateway"
+BASE="$HOME/.local/share/llm-gateway"
+CONFIG="$HOME/.config/llm-gateway/config.json"
+LOG_DIR="$HOME/.local/state/llm-gateway"
+SOURCE_FILE="$LOG_DIR/source-root"
+UID_NUM="$(id -u)"
+OS="$(uname -s)"
+
+gateway_port() {
+  /usr/bin/env python3 - "$CONFIG" <<'PY'
+import json
+import sys
+
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    print(int((data.get("listen") or {}).get("port", 8787)))
+except Exception:
+    print(8787)
+PY
+}
+
+svc_start() {
+  case "$OS" in
+    Darwin)
+      launchctl bootstrap "gui/$UID_NUM" "$HOME/Library/LaunchAgents/$LABEL.plist" 2>/dev/null || true
+      launchctl kickstart -k "gui/$UID_NUM/$LABEL"
+      ;;
+    Linux)
+      systemctl --user start "$LABEL.service"
+      ;;
+    *)
+      echo "unsupported OS: $OS" >&2
+      exit 1
+      ;;
+  esac
+}
+
+svc_stop() {
+  case "$OS" in
+    Darwin)
+      launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+      ;;
+    Linux)
+      systemctl --user stop "$LABEL.service"
+      ;;
+    *)
+      echo "unsupported OS: $OS" >&2
+      exit 1
+      ;;
+  esac
+}
+
+source_dir() {
+  local dir="" script_dir=""
+  if [ -f "$SOURCE_FILE" ]; then
+    IFS= read -r dir < "$SOURCE_FILE" || true
+  fi
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+  if { [ -z "$dir" ] || [ ! -f "$dir/install.sh" ]; } && [ -f "$script_dir/install.sh" ]; then
+    dir="$script_dir"
+  fi
+  if [ -z "$dir" ] || [ ! -f "$dir/install.sh" ]; then
+    echo "llm-gateway: 找不到源码目录，请先运行 llm-gateway 仓库中的 install.sh" >&2
+    return 1
+  fi
+  printf '%s\n' "$dir"
+}
+
+mkdir -p "$LOG_DIR"
+
+case "${1:-status}" in
+  run)
+    exec /usr/bin/env python3 "$BASE/gateway.py" --config "$CONFIG"
+    ;;
+  start)
+    svc_start
+    ;;
+  stop)
+    svc_stop
+    ;;
+  restart)
+    svc_stop
+    sleep 1
+    svc_start
+    ;;
+  deploy)
+    target_source="$(source_dir)"
+    exec bash "$target_source/install.sh"
+    ;;
+  status)
+    port="$(gateway_port)"
+    if curl -fsS "http://127.0.0.1:$port/health"; then
+      echo
+    else
+      echo "gateway down" >&2
+      exit 1
+    fi
+    ;;
+  logs)
+    tail -n 120 -F "$LOG_DIR/gateway.log"
+    ;;
+  sync-models)
+    exec /usr/bin/env python3 "$BASE/gateway.py" --config "$CONFIG" --sync-models
+    ;;
+  update|sync)
+    /usr/bin/env python3 "$BASE/gateway.py" --config "$CONFIG" --sync-models
+    ;;
+  prune-stats)
+    exec /usr/bin/env python3 "$BASE/gateway.py" --config "$CONFIG" --prune-stats
+    ;;
+  reprice-stats)
+    exec /usr/bin/env python3 "$BASE/gateway.py" --config "$CONFIG" --reprice-stats
+    ;;
+  ui)
+    url="http://127.0.0.1:$(gateway_port)/dashboard"
+    echo "$url"
+    if [ "$OS" = "Darwin" ] && command -v open >/dev/null 2>&1; then
+      open "$url" >/dev/null 2>&1 || true
+    elif command -v xdg-open >/dev/null 2>&1; then
+      xdg-open "$url" >/dev/null 2>&1 || true
+    fi
+    ;;
+  *)
+    echo "usage: $0 {start|stop|restart|deploy|status|logs|sync-models|update|prune-stats|reprice-stats|ui|run}" >&2
+    exit 2
+    ;;
+esac

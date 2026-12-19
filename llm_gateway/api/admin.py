@@ -1,0 +1,209 @@
+"""Non-sensitive admin overview payload builder."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ..catalog import CatalogSyncer
+from ..config import Config
+from ..constants import LOG
+from ..routing import public_endpoint_url, route_for_protocol
+from ..stats import StatsStore
+
+
+def build_admin_overview(
+    config: Config,
+    syncer: CatalogSyncer,
+    stats: StatsStore,
+) -> dict[str, Any]:
+    catalog, catalog_updated_at = syncer.snapshot()
+    catalog_error = ""
+    if catalog is None:
+        try:
+            catalog = syncer.sync(force=False)
+            _, catalog_updated_at = syncer.snapshot()
+        except Exception as exc:
+            LOG.warning("admin catalog snapshot failed", exc_info=True)
+            catalog_error = str(exc)
+            catalog = {"models": []}
+
+    raw_models = catalog.get("models") if isinstance(catalog, dict) else []
+    if not isinstance(raw_models, list):
+        raw_models = []
+    models: list[dict[str, Any]] = []
+    provider_model_counts: dict[str, int] = {}
+    for raw_model in raw_models:
+        if not isinstance(raw_model, dict):
+            continue
+        slug = str(raw_model.get("slug") or "").strip()
+        if not slug:
+            continue
+        provider = config.match_provider(slug)
+        if provider is None:
+            continue
+        bare_model = slug.split("/", 1)[1] if "/" in slug else slug
+        price = stats.pricing.lookup(provider.id, slug, bare_model)
+        pricing_payload = None
+        if price is not None:
+            adapter = price.adapter.describe()
+            pricing_payload = {
+                "input": price.input_per_m,
+                "output": price.output_per_m,
+                "cache_read": price.cache_read_per_m,
+                "cache_write": price.cache_write_per_m,
+                "currency": price.currency,
+                "tiers": len(price.tiers),
+                "adapter": adapter.get("type") or "standard",
+                "adapter_label": adapter.get("label") or "标准计价",
+                "adapter_summary": adapter.get("summary") or "",
+                "peak_multiplier": adapter.get("peak_multiplier", 1.0),
+            }
+        if provider.protocols_configured:
+            native_protocols = provider.native_protocols_for_model(
+                slug, bare_model
+            )
+        else:
+            native_protocols = (
+                ["chat_completions"]
+                if provider.responses_mode == "via_chat_completions"
+                else ["responses"]
+            )
+        compatibility: list[dict[str, str]] = []
+        adapter_config = provider.adapter_for_model(
+            "responses_via_chat_v1", slug, bare_model
+        )
+        if adapter_config is not None and (
+            not provider.protocols_configured
+            or "chat_completions" in native_protocols
+        ):
+            compatibility.append(
+                {
+                    "route": "/v1/responses",
+                    "upstream_protocol": "chat_completions",
+                    "adapter": "responses_via_chat_v1",
+                }
+            )
+        provider_model_counts[provider.id] = (
+            provider_model_counts.get(provider.id, 0) + 1
+        )
+        reasoning_levels = raw_model.get("supported_reasoning_levels")
+        if not isinstance(reasoning_levels, list):
+            effort = raw_model.get("effort")
+            reasoning_levels = (
+                effort.get("supported_levels")
+                if isinstance(effort, dict)
+                else []
+            )
+        models.append(
+            {
+                "slug": slug,
+                "display_name": str(raw_model.get("display_name") or slug),
+                "description": str(raw_model.get("description") or ""),
+                "provider": provider.id,
+                "provider_name": provider.display_name,
+                "visibility": str(raw_model.get("visibility") or "list"),
+                "native_protocols": native_protocols,
+                "compatibility": compatibility,
+                "context_window": int(
+                    raw_model.get("max_context_window")
+                    or raw_model.get("context_window")
+                    or 0
+                ),
+                "max_output_tokens": int(
+                    raw_model.get("max_output_tokens") or 0
+                ),
+                "input_modalities": raw_model.get("input_modalities") or [],
+                "output_modalities": raw_model.get("output_modalities") or [],
+                "reasoning_levels": reasoning_levels,
+                "protocols_configured": provider.protocols_configured,
+                "pricing": pricing_payload,
+            }
+        )
+
+    providers_payload: list[dict[str, Any]] = []
+    for provider in config.providers:
+        if provider.protocols_configured:
+            native_defaults = list(provider.native_protocols)
+        else:
+            native_defaults = (
+                ["chat_completions"]
+                if provider.responses_mode == "via_chat_completions"
+                else ["responses"]
+            )
+        protocols_payload: list[dict[str, Any]] = []
+        for protocol in native_defaults:
+            protocol_route = route_for_protocol(protocol)
+            protocols_payload.append(
+                {
+                    "id": protocol,
+                    "route": protocol_route,
+                    "endpoint": public_endpoint_url(
+                        provider.endpoint_url(protocol_route)
+                        if protocol_route
+                        else ""
+                    ),
+                    "auth": (
+                        provider.protocol_auth.get(protocol)
+                        or (
+                            provider.anthropic_auth_header
+                            if protocol == "messages"
+                            and provider.anthropic_auth_header
+                            else "default"
+                        )
+                    ),
+                }
+            )
+        adapters_payload = [
+            {
+                "name": name,
+                "models": list(adapter_config.get("models") or []),
+                "profile": str(adapter_config.get("profile") or ""),
+                "legacy": bool(adapter_config.get("legacy")),
+                "enabled": adapter_config.get("enabled", True) is not False,
+            }
+            for name, adapter_config in provider.adapters.items()
+            if isinstance(adapter_config, dict)
+        ]
+        providers_payload.append(
+            {
+                "id": provider.id,
+                "display_name": provider.display_name,
+                "prefix": provider.prefix,
+                "base_url": public_endpoint_url(provider.base_url),
+                "protocols_configured": provider.protocols_configured,
+                "protocols": protocols_payload,
+                "adapters": adapters_payload,
+                "model_overrides": provider.model_protocols,
+                "model_count": provider_model_counts.get(provider.id, 0),
+                "legacy_responses_mode": (
+                    provider.responses_mode
+                    if not provider.protocols_configured
+                    else ""
+                ),
+            }
+        )
+
+    try:
+        storage = stats.query_storage()
+    except Exception as exc:
+        storage = {"error": str(exc)}
+    return {
+        "gateway": {
+            "listen": f"{config.listen_host}:{config.listen_port}",
+            "config_path": str(config.path),
+            "model_cache_path": config.model_cache_path,
+            "codex_catalog_path": config.codex_catalog_path,
+            "refresh_interval_sec": config.catalog_refresh_interval_sec,
+            "stats_enabled": config.stats_enabled,
+            "default_model": config.default_model,
+        },
+        "catalog": {
+            "updated_at": catalog_updated_at,
+            "model_count": len(models),
+            "provider_cache": syncer.provider_cache_snapshot(),
+            "error": catalog_error,
+        },
+        "providers": providers_payload,
+        "models": models,
+        "storage": storage,
+    }
