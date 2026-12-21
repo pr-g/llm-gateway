@@ -3920,6 +3920,14 @@ class EndToEndGatewayTests(unittest.TestCase):
                 self.assertIn("Responses 转 Chat", admin_i18n)
                 self.assertIn("会出现在客户端模型列表", admin_i18n)
                 self.assertIn("不会出现在客户端模型列表", admin_i18n)
+                self.assertRegex(
+                    page,
+                    r'href="/static/admin/admin\.css\?v=[0-9a-f]{12}"',
+                )
+                self.assertRegex(
+                    page,
+                    r'src="/static/admin/admin\.js\?v=[0-9a-f]{12}"',
+                )
             if path == "/admin/api-keys":
                 self.assertIn('data-page="api-keys"', page)
                 self.assertIn('id="applyForm"', admin_js)
@@ -4167,6 +4175,14 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertIn("/vendor/chart.umd.min.js", dashboard)
         self.assertIn("/vendor/air-datepicker.js", dashboard)
         self.assertIn("/vendor/air-datepicker.css", dashboard)
+        self.assertRegex(
+            dashboard,
+            r'href="/vendor/air-datepicker\.css\?v=[0-9a-f]{12}"',
+        )
+        self.assertRegex(
+            dashboard,
+            r'href="/static/dashboard/dashboard\.css\?v=[0-9a-f]{12}"',
+        )
         self.assertIn("/api/stats/daily", dashboard_js)
         self.assertIn('value="token_breakdown"', dashboard)
         self.assertNotIn('value="success_rate"', dashboard)

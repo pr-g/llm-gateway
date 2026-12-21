@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -20,9 +21,47 @@ _CONTENT_TYPES = {
     ".ico": "image/x-icon",
 }
 
+_ASSET_URL_RE = re.compile(
+    r'(?P<prefix>(?:src|href)=")(?P<url>/(?:static|vendor)/[^"?#]+)(?P<suffix>")'
+)
+_ASSET_VERSIONS: dict[tuple[str, int, int], str] = {}
+
 
 def page_path(name: str) -> Path:
     return PAGES_DIR / Path(name).name
+
+
+def _asset_version(route: str) -> str:
+    if route.startswith("/static/"):
+        resolved = _resolve_asset(STATIC_DIR, route[len("/static/") :])
+    elif route.startswith("/vendor/"):
+        resolved = _resolve_asset(VENDOR_DIR, route[len("/vendor/") :])
+    else:
+        return ""
+    if resolved is None:
+        return ""
+    asset_path = resolved[0]
+    try:
+        info = asset_path.stat()
+    except OSError:
+        return ""
+    key = (str(asset_path), info.st_mtime_ns, info.st_size)
+    cached = _ASSET_VERSIONS.get(key)
+    if cached is None:
+        try:
+            cached = hashlib.sha256(asset_path.read_bytes()).hexdigest()[:12]
+        except OSError:
+            return ""
+        _ASSET_VERSIONS[key] = cached
+    return cached
+
+
+def _version_asset_url(match: re.Match[str]) -> str:
+    url = match.group("url")
+    version = _asset_version(url)
+    if not version:
+        return match.group(0)
+    return f'{match.group("prefix")}{url}?v={version}{match.group("suffix")}'
 
 
 def render_page(path: Path, language: str = "en") -> bytes | None:
@@ -43,6 +82,7 @@ def render_page(path: Path, language: str = "en") -> bytes | None:
         html,
         count=1,
     )
+    html = _ASSET_URL_RE.sub(_version_asset_url, html)
     return html.encode("utf-8")
 
 
