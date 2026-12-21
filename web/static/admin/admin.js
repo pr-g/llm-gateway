@@ -692,23 +692,130 @@ function copyText(text, button) {
     done();
   }
 }
+function fmtIsoTime(value) {
+  if (!value) return '-';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const pad = (part) => String(part).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+function normalizePublicOrigin(value, fallback) {
+  const raw = String(value || '').trim();
+  if (!raw) return fallback;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return fallback;
+    return parsed.origin;
+  } catch (_) {
+    return fallback;
+  }
+}
+function buildVscodeConfig(data, origin) {
+  const defaultModel = (data && data.gateway && data.gateway.default_model) || '<provider>/<model>';
+  const models = Array.isArray(data && data.models) ? data.models : [];
+  const modelInfo = models.find((item) => item.slug === defaultModel) || {};
+  let contextWindow = Number(modelInfo.context_window || 0);
+  if (!Number.isFinite(contextWindow) || contextWindow < 1024) contextWindow = 128000;
+  let maxOutputTokens = Number(modelInfo.max_output_tokens || 0);
+  if (!Number.isFinite(maxOutputTokens) || maxOutputTokens < 1) maxOutputTokens = Math.min(16000, contextWindow);
+  if (maxOutputTokens >= contextWindow) maxOutputTokens = Math.max(1, Math.floor(contextWindow / 4));
+  const model = {
+    id: defaultModel,
+    name: modelInfo.display_name || defaultModel,
+    url: `${origin}/v1/responses`,
+    toolCalling: true,
+    maxInputTokens: Math.max(1, contextWindow - maxOutputTokens),
+    maxOutputTokens,
+    statefulResponses: false,
+  };
+  const modalities = Array.isArray(modelInfo.input_modalities) ? modelInfo.input_modalities : [];
+  if (modalities.includes('image')) model.vision = true;
+  const reasoningLevels = Array.isArray(modelInfo.reasoning_levels)
+    ? modelInfo.reasoning_levels
+      .map((level) => (typeof level === 'string' ? level : level && level.effort))
+      .filter(Boolean)
+    : [];
+  if (reasoningLevels.length) {
+    model.thinking = true;
+    model.supportsReasoningEffort = reasoningLevels;
+  }
+  return JSON.stringify([
+    {
+      name: 'LLM Gateway',
+      vendor: 'customendpoint',
+      apiKey: '${input:llmGatewayApiKey}',
+      apiType: 'responses',
+      models: [model],
+    },
+  ], null, 2);
+}
+function apiKeyHistoryHtml(tokens) {
+  if (!tokens.length) {
+    return `<tr><td colspan="5" class="empty">${esc(t('apikey.historyEmpty'))}</td></tr>`;
+  }
+  return tokens.map((token) => {
+    const active = token.status === 'active' && !token.revoked_at;
+    const status = active
+      ? `<span class="badge green">${esc(t('apikey.statusActive'))}</span>`
+      : `<span class="badge red">${esc(t('apikey.statusRevoked'))}</span>${token.revoked_at ? `<div class="token-revoked-at">${esc(t('apikey.revokedAt', { time: fmtIsoTime(token.revoked_at) }))}</div>` : ''}`;
+    const action = active
+      ? `<button class="btn small danger" type="button" data-revoke-token="${esc(token.id)}">${esc(t('apikey.revoke'))}</button>`
+      : '<span class="meta">-</span>';
+    return `<tr>
+      <td>${esc(token.label)}</td>
+      <td><code class="token-id">#${esc(token.id)}</code></td>
+      <td>${esc(fmtIsoTime(token.created_at))}</td>
+      <td>${status}</td>
+      <td>${action}</td>
+    </tr>`;
+  }).join('');
+}
+function renderTokenHistory() {
+  const body = document.getElementById('apiKeyHistoryBody');
+  if (!body) return;
+  const tokens = overview && overview.access && Array.isArray(overview.access.tokens)
+    ? overview.access.tokens
+    : [];
+  body.innerHTML = apiKeyHistoryHtml(tokens);
+}
 function renderApiKeys(data) {
   const defaultModel = (data && data.gateway && data.gateway.default_model) || '<provider>/<model>';
+  const origin = window.location.origin;
+  const access = (data && data.access) || {};
+  const applyEnabled = access.apply_enabled !== false;
+  const tokens = Array.isArray(access.tokens) ? access.tokens : [];
+  const vscodeConfig = buildVscodeConfig(data, origin);
+  const endpointRows = [
+    ['customBaseUrl', 'apikey.endpointBase', `${origin}/v1`],
+    ['customResponsesUrl', 'apikey.endpointResponses', `${origin}/v1/responses`],
+    ['customChatUrl', 'apikey.endpointChat', `${origin}/v1/chat/completions`],
+    ['customMessagesUrl', 'apikey.endpointMessages', `${origin}/v1/messages`],
+    ['customModelsUrl', 'apikey.endpointModels', `${origin}/v1/models`],
+    ['customModelId', 'apikey.modelId', defaultModel],
+    ['customAuthHeader', 'apikey.authHeader', 'Authorization: Bearer <API Key>\nx-api-key: <API Key>'],
+  ].map(([id, labelKey, value]) => `
+    <div class="endpoint-item">
+      <div class="endpoint-label">${esc(t(labelKey))}</div>
+      <div class="copy-row">
+        <code class="endpoint-value" id="${id}">${esc(value)}</code>
+        <button class="btn small" data-copy-target="${id}" type="button">${esc(t('apikey.copy'))}</button>
+      </div>
+    </div>`).join('');
   app.innerHTML = `
-    <div class="api-key-wrap">
+    <div class="api-key-wrap api-key-stack">
       <section class="card">
         <div class="section-title" style="margin-top:0">
           <h2>${esc(t('apikey.title'))}</h2>
           <span class="meta">${esc(t('apikey.subtitle'))}</span>
         </div>
-        <form id="applyForm">
+        ${applyEnabled ? `<form id="applyForm">
           <div class="field">
             <label for="labelInput">${esc(t('apikey.label'))}</label>
             <input id="labelInput" type="text" maxlength="40" required autocomplete="off" placeholder="${esc(t('apikey.placeholder'))}" />
             <div class="hint">${esc(t('apikey.hint'))}</div>
           </div>
           <button class="btn primary" id="applyBtn" type="submit">${esc(t('apikey.submit'))}</button>
-        </form>
+        </form>` : `<div class="note">${esc(t('apikey.applyDisabled'))}</div>`}
         <div class="api-key-result" id="applyResult">
           <div class="result-title">${esc(t('apikey.issuedPrefix'))} <strong id="resultLabel"></strong>${t('apikey.issuedSuffix') ? ` ${esc(t('apikey.issuedSuffix'))}` : ''}</div>
           <div class="field">
@@ -754,16 +861,101 @@ function renderApiKeys(data) {
             </div>
             <pre id="curlSnippet"></pre>
           </div>
+          <div class="note">${t('apikey.vscodeHint')}</div>
           <div class="note">${t('apikey.otherNote')}</div>
         </div>
+      </section>
+      <section class="card" id="customEndpoint">
+        <div class="section-title" style="margin-top:0">
+          <h2>${esc(t('apikey.customTitle'))}</h2>
+          <span class="meta">${esc(t('apikey.customSubtitle'))}</span>
+        </div>
+        <div class="field">
+          <label for="publicOriginInput">${esc(t('apikey.publicOrigin'))}</label>
+          <input id="publicOriginInput" type="url" value="${esc(origin)}" autocomplete="off" spellcheck="false" />
+          <div class="hint">${esc(t('apikey.publicOriginHint'))}</div>
+        </div>
+        <div class="endpoint-grid">${endpointRows}</div>
+        <div class="snippet-block">
+          <div class="snippet-head">
+            <span>${esc(t('apikey.vscodeTitle'))}</span>
+            <button class="btn small" data-copy-target="vscodeConfig" type="button">${esc(t('apikey.copy'))}</button>
+          </div>
+          <ol class="api-guide-steps">
+            <li>${t('apikey.vscodeStep1')}</li>
+            <li>${t('apikey.vscodeStep2')}</li>
+            <li>${t('apikey.vscodeStep3')}</li>
+          </ol>
+          <pre id="vscodeConfig">${esc(vscodeConfig)}</pre>
+          <div class="note">${t('apikey.vscodeFullUrlNote')}</div>
+          <div class="note">${t('apikey.vscodeSecretNote')}</div>
+        </div>
+      </section>
+      <section class="card">
+        <div class="section-title" style="margin-top:0">
+          <h2>${esc(t('apikey.historyTitle'))}</h2>
+          <span class="meta">${esc(t('apikey.historySubtitle'))}</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>${esc(t('apikey.colLabel'))}</th>
+              <th>${esc(t('apikey.colId'))}</th>
+              <th>${esc(t('apikey.colCreated'))}</th>
+              <th>${esc(t('apikey.colStatus'))}</th>
+              <th>${esc(t('apikey.colAction'))}</th>
+            </tr></thead>
+            <tbody id="apiKeyHistoryBody">${apiKeyHistoryHtml(tokens)}</tbody>
+          </table>
+        </div>
+        <div class="note">${t('apikey.historyStaticNote')}</div>
       </section>
     </div>`;
 
   const form = document.getElementById('applyForm');
-  const labelInput = document.getElementById('labelInput');
-  const applyBtn = document.getElementById('applyBtn');
-  const result = document.getElementById('applyResult');
   const copyTokenBtn = document.getElementById('copyTokenBtn');
+  const publicOriginInput = document.getElementById('publicOriginInput');
+  let lastIssued = null;
+  const fillIssuedSnippets = (issued, label, model, base) => {
+    document.getElementById('resultLabel').textContent = issued.label || label;
+    document.getElementById('tokenValue').value = issued.token || '';
+    document.getElementById('baseUrl').textContent = base;
+    document.getElementById('codexSnippet').textContent = [
+      '[model_providers.llm]',
+      'name = "LLM Gateway"',
+      `base_url = "${base}/v1"`,
+      `model_catalog_url = "${base}/v1/model_catalog.json"`,
+      'env_key = "LLM_GATEWAY_API_KEY"',
+      'wire_api = "responses"',
+      'stream_max_retries = 100',
+    ].join('\n');
+    document.getElementById('tokenEnvSnippet').textContent =
+      `export LLM_GATEWAY_API_KEY="${issued.token}"`;
+    document.getElementById('claudeSnippet').textContent = [
+      `export ANTHROPIC_BASE_URL="${base}"`,
+      `export ANTHROPIC_AUTH_TOKEN="${issued.token}"`,
+    ].join('\n');
+    document.getElementById('curlSnippet').textContent = [
+      `curl ${base}/v1/responses \\`,
+      `  -H "Authorization: Bearer ${issued.token}" \\`,
+      '  -H "Content-Type: application/json" \\',
+      `  -d '{"model":"${model}","input":"reply only OK","max_output_tokens":16}'`,
+    ].join('\n');
+  };
+  const applyPublicOrigin = () => {
+    const base = normalizePublicOrigin(publicOriginInput.value, origin);
+    publicOriginInput.value = base;
+    document.getElementById('customBaseUrl').textContent = `${base}/v1`;
+    document.getElementById('customResponsesUrl').textContent = `${base}/v1/responses`;
+    document.getElementById('customChatUrl').textContent = `${base}/v1/chat/completions`;
+    document.getElementById('customMessagesUrl').textContent = `${base}/v1/messages`;
+    document.getElementById('customModelsUrl').textContent = `${base}/v1/models`;
+    document.getElementById('vscodeConfig').textContent = buildVscodeConfig(data, base);
+    if (lastIssued) {
+      fillIssuedSnippets(lastIssued.issued, lastIssued.label, lastIssued.model, base);
+    }
+  };
+  publicOriginInput.addEventListener('change', applyPublicOrigin);
   copyTokenBtn.addEventListener('click', () => {
     copyText(document.getElementById('tokenValue').value, copyTokenBtn);
   });
@@ -773,58 +965,91 @@ function renderApiKeys(data) {
       copyText(target ? target.textContent : '', button);
     });
   });
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const label = labelInput.value.trim();
-    if (!label) {
-      showBanner(t('apikey.nameRequired'), 'error');
-      return;
-    }
-    applyBtn.disabled = true;
+  if (form) {
+    const labelInput = document.getElementById('labelInput');
+    const applyBtn = document.getElementById('applyBtn');
+    const result = document.getElementById('applyResult');
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const label = labelInput.value.trim();
+      if (!label) {
+        showBanner(t('apikey.nameRequired'), 'error');
+        return;
+      }
+      applyBtn.disabled = true;
+      showBanner('');
+      try {
+        const response = await fetch('/api/access/apply', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ label }),
+        });
+        const issued = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(issued?.error?.message || `${response.status} ${response.statusText}`);
+        }
+        const model = issued.default_model || defaultModel;
+        const base = normalizePublicOrigin(publicOriginInput.value, origin);
+        lastIssued = { issued, label, model };
+        fillIssuedSnippets(issued, label, model, base);
+        if (overview && issued.id) {
+          if (!overview.access) overview.access = {};
+          const current = Array.isArray(overview.access.tokens) ? overview.access.tokens : [];
+          overview.access.tokens = [
+            {
+              id: issued.id,
+              label: issued.label || label,
+              created_at: issued.created_at || '',
+              revoked_at: '',
+              status: 'active',
+            },
+            ...current.filter((item) => item.id !== issued.id),
+          ];
+          renderTokenHistory();
+        }
+        result.classList.add('show');
+        showBanner(t('apikey.issuedBanner'), 'ok');
+        result.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      } catch (err) {
+        showBanner(t('apikey.applyFailed', { message: err.message || t('apikey.retry') }), 'error');
+      } finally {
+        applyBtn.disabled = false;
+      }
+    });
+  }
+  const historyBody = document.getElementById('apiKeyHistoryBody');
+  historyBody.addEventListener('click', async (event) => {
+    const button = event.target.closest('button[data-revoke-token]');
+    if (!button) return;
+    const tokenId = button.dataset.revokeToken;
+    const current = overview && overview.access && Array.isArray(overview.access.tokens)
+      ? overview.access.tokens
+      : [];
+    const token = current.find((item) => item.id === tokenId);
+    if (!token) return;
+    if (!window.confirm(t('apikey.revokeConfirm', { label: token.label }))) return;
+    button.disabled = true;
+    button.textContent = t('apikey.revoking');
     showBanner('');
     try {
-      const response = await fetch('/api/access/apply', {
+      const payload = await getJSON('/api/access/revoke', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ label }),
+        body: JSON.stringify({ id: tokenId }),
       });
-      const issued = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(issued?.error?.message || `${response.status} ${response.statusText}`);
+      if (overview && overview.access) {
+        if (Array.isArray(payload.tokens)) {
+          overview.access.tokens = payload.tokens;
+        } else {
+          token.status = 'revoked';
+          token.revoked_at = (payload.token && payload.token.revoked_at) || new Date().toISOString();
+        }
       }
-      const origin = window.location.origin;
-      const model = issued.default_model || defaultModel;
-      document.getElementById('resultLabel').textContent = issued.label || label;
-      document.getElementById('tokenValue').value = issued.token || '';
-      document.getElementById('baseUrl').textContent = origin;
-      document.getElementById('codexSnippet').textContent = [
-        '[model_providers.llm]',
-        'name = "LLM Gateway"',
-        `base_url = "${origin}/v1"`,
-        `model_catalog_url = "${origin}/v1/model_catalog.json"`,
-        'env_key = "LLM_GATEWAY_API_KEY"',
-        'wire_api = "responses"',
-        'stream_max_retries = 100',
-      ].join('\n');
-      document.getElementById('tokenEnvSnippet').textContent =
-        `export LLM_GATEWAY_API_KEY="${issued.token}"`;
-      document.getElementById('claudeSnippet').textContent = [
-        `export ANTHROPIC_BASE_URL="${origin}"`,
-        `export ANTHROPIC_AUTH_TOKEN="${issued.token}"`,
-      ].join('\n');
-      document.getElementById('curlSnippet').textContent = [
-        `curl ${origin}/v1/responses \\`,
-        `  -H "Authorization: Bearer ${issued.token}" \\`,
-        '  -H "Content-Type: application/json" \\',
-        `  -d '{"model":"${model}","input":"reply only OK","max_output_tokens":16}'`,
-      ].join('\n');
-      result.classList.add('show');
-      showBanner(t('apikey.issuedBanner'), 'ok');
-      result.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      renderTokenHistory();
+      showBanner(t('apikey.revokedBanner', { label: token.label }), 'ok');
     } catch (err) {
-      showBanner(t('apikey.applyFailed', { message: err.message || t('apikey.retry') }), 'error');
-    } finally {
-      applyBtn.disabled = false;
+      renderTokenHistory();
+      showBanner(t('apikey.revokeFailed', { message: err.message || t('apikey.retry') }), 'error');
     }
   });
 }

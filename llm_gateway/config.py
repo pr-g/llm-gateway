@@ -14,6 +14,7 @@ from .constants import (
     DEFAULT_LOG_BACKUP_COUNT,
     DEFAULT_LOG_MAX_BYTES,
     LOG,
+    MAX_DYNAMIC_ACCESS_TOKEN_RECORDS,
     MAX_DYNAMIC_ACCESS_TOKENS,
     STATE_DIR,
 )
@@ -206,6 +207,7 @@ class Config:
         records = raw.get("tokens") if isinstance(raw, dict) else raw
         if not isinstance(records, list):
             return
+        seen_digests: set[str] = set()
         for item in records:
             if not isinstance(item, dict):
                 continue
@@ -218,16 +220,20 @@ class Config:
                 int(digest, 16)
             except ValueError:
                 continue
-            if digest in self.access_dynamic_tokens:
+            if digest in seen_digests:
                 continue
-            self.access_dynamic_records.append(
-                {
-                    "label": label,
-                    "token_sha256": digest,
-                    "created_at": created_at,
-                }
-            )
-            self.access_dynamic_tokens[digest] = label
+            seen_digests.add(digest)
+            record = {
+                "label": label,
+                "token_sha256": digest,
+                "created_at": created_at,
+            }
+            revoked_at = str(item.get("revoked_at") or "").strip()
+            if revoked_at:
+                record["revoked_at"] = revoked_at
+            self.access_dynamic_records.append(record)
+            if not revoked_at:
+                self.access_dynamic_tokens[digest] = label
 
     def _save_dynamic_access_tokens(
         self, records: list[dict[str, str]]
@@ -254,7 +260,7 @@ class Config:
             raise
 
     def has_access_tokens(self) -> bool:
-        return bool(self.access_tokens or self.access_dynamic_tokens)
+        return bool(self.access_tokens or self.access_dynamic_records)
 
     def local_access_token(self) -> str:
         for token, label in self.access_tokens.items():
@@ -276,6 +282,31 @@ class Config:
         with self._access_token_lock:
             return self.access_dynamic_tokens.get(digest)
 
+    @staticmethod
+    def _dynamic_access_token_id(digest: str) -> str:
+        return digest[:16]
+
+    def _dynamic_access_token_payload(
+        self, record: dict[str, str]
+    ) -> dict[str, object]:
+        revoked_at = str(record.get("revoked_at") or "")
+        digest = str(record.get("token_sha256") or "")
+        return {
+            "id": self._dynamic_access_token_id(digest),
+            "label": str(record.get("label") or ""),
+            "created_at": str(record.get("created_at") or ""),
+            "revoked_at": revoked_at,
+            "status": "revoked" if revoked_at else "active",
+        }
+
+    def list_access_tokens(self) -> list[dict[str, object]]:
+        with self._access_token_lock:
+            records = list(self.access_dynamic_records)
+        return [
+            self._dynamic_access_token_payload(record)
+            for record in reversed(records)
+        ]
+
     def apply_access_token(self, label: object) -> dict[str, str]:
         label_text = str(label or "").strip()
         if not label_text:
@@ -290,7 +321,12 @@ class Config:
         if label_text.casefold() in reserved:
             raise ValueError("该名称已被占用，请更换名称")
         with self._access_token_lock:
-            if len(self.access_dynamic_records) >= MAX_DYNAMIC_ACCESS_TOKENS:
+            active_count = sum(
+                1
+                for record in self.access_dynamic_records
+                if not record.get("revoked_at")
+            )
+            if active_count >= MAX_DYNAMIC_ACCESS_TOKENS:
                 raise ValueError("API Key 数量已达上限，请联系管理员")
             for _ in range(5):
                 token = secrets.token_urlsafe(32)
@@ -313,14 +349,54 @@ class Config:
                 "created_at": created_at,
             }
             records = [*self.access_dynamic_records, record]
+            while len(records) > MAX_DYNAMIC_ACCESS_TOKEN_RECORDS:
+                revoked_index = next(
+                    (
+                        index
+                        for index, item in enumerate(records)
+                        if item.get("revoked_at")
+                    ),
+                    None,
+                )
+                if revoked_index is None:
+                    break
+                records.pop(revoked_index)
             self._save_dynamic_access_tokens(records)
             self.access_dynamic_records = records
             self.access_dynamic_tokens[digest] = label_text
         return {
+            "id": self._dynamic_access_token_id(digest),
             "label": label_text,
             "token": token,
             "created_at": created_at,
         }
+
+    def revoke_access_token(self, token_id: object) -> dict[str, object]:
+        normalized = str(token_id or "").strip().lower()
+        if len(normalized) != 16:
+            raise ValueError("无效的 API Key 记录")
+        try:
+            int(normalized, 16)
+        except ValueError as exc:
+            raise ValueError("无效的 API Key 记录") from exc
+        with self._access_token_lock:
+            for index, record in enumerate(self.access_dynamic_records):
+                digest = str(record.get("token_sha256") or "")
+                if self._dynamic_access_token_id(digest) != normalized:
+                    continue
+                if record.get("revoked_at"):
+                    return self._dynamic_access_token_payload(record)
+                revoked_at = time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
+                )
+                updated = {**record, "revoked_at": revoked_at}
+                records = list(self.access_dynamic_records)
+                records[index] = updated
+                self._save_dynamic_access_tokens(records)
+                self.access_dynamic_records = records
+                self.access_dynamic_tokens.pop(digest, None)
+                return self._dynamic_access_token_payload(updated)
+        raise LookupError("API Key 记录不存在")
 
     def provider_by_id(self, provider_id: str) -> ProviderSpec | None:
         for provider in self.providers:

@@ -31,7 +31,8 @@ llm-gateway-service ui          # 打开用量/配额看板
 
 管理页：`/admin/providers`（Provider 原生协议、端点、模型覆盖与 Adapter）、
 `/admin/models`（模型目录与主动刷新模型信息）、`/admin/system`（配置、缓存与存储状态）。
-`/admin/api-keys`（兼容 `/token`）为 API Key 自助申请页（展示 Codex / Claude Code / cURL 用法）；管理数据 API 为
+`/admin/api-keys`（兼容 `/token`）为 API Key 自助申请页（展示 Codex / Claude Code / cURL
+与 VS Code Custom Endpoint 通用接入信息，并支持历史记录与撤销）；管理数据 API 为
 `GET /api/admin/overview`，刷新模型仍用 `POST /api/models/refresh`。
 
 `/health` 返回 `status: ok` 并列出已配置 Providers。
@@ -148,9 +149,11 @@ Claude Code 的 provider 由 `ANTHROPIC_BASE_URL` 决定；改完重开 `claude`
   `access.user_tokens: [{"label":"local","token":"..."},{"label":"alice","token":"..."}]`
   （兼容旧的 `access.token` + `token_label`）；本机也使用 `local` API Key，走与其他设备
   相同的校验流程；`/admin/api-keys`（兼容 `/token`）可自助申请临时分配的 API Key
-  （仅保存 SHA-256 哈希到
-  `~/.local/state/llm-gateway/access-tokens.json`，重启后仍有效；`access.apply_enabled: false`
-  可关闭）；Codex 配置使用 `env_key = "LLM_GATEWAY_API_KEY"` 从环境变量
+  （`POST /api/access/apply`；`POST /api/access/revoke` 可按不可逆短 ID 立即撤销，记录保留在
+  历史中）。动态记录保存 SHA-256 哈希、标签与签发/撤销时间到
+  `~/.local/state/llm-gateway/access-tokens.json`，不保存明文，重启后仍有效；
+  `access.apply_enabled: false` 只关闭新申请）；Codex 配置使用
+  `env_key = "LLM_GATEWAY_API_KEY"` 从环境变量
   （或 `~/.codex/.env`）读取 Token，不把 Token 写进仓库配置；
   看板顶部“全部用户”下拉按标签筛选，最近记录也会显示标签。
 - 每日明细：`GET /api/stats/daily?range=today|7d|30d|90d|180d&provider=&model=`；看板含
@@ -266,7 +269,8 @@ curl -s http://127.0.0.1:8787/v1/responses \
 - 主网关默认只绑定 `127.0.0.1`；如需其他电脑访问，把 `listen.host` 改为 `0.0.0.0`，
   同时配置 `access.allowed_ips`（CIDR 白名单）与 `access.user_tokens`（按设备/用户配置 API Key）。
 - 白名单内的看板、各 `/admin/*` 管理页及 `/api/stats/*`、`/api/admin/overview`
-  等只读 GET 接口免 API Key；`/admin/api-keys`（兼容 `/token`）与 `POST /api/access/apply` 同样只受 `allowed_ips`
-  限制、无需已有 API Key（`access.apply_enabled: false` 可关闭申请）。模型调用和管理操作
+  等只读 GET 接口免 API Key；`/admin/api-keys`（兼容 `/token`）、`POST /api/access/apply`
+  与 `POST /api/access/revoke` 同样只受 `allowed_ips` 限制、无需已有 API Key
+  （`access.apply_enabled: false` 只关闭新申请）。模型调用和管理操作
   POST 仍需要 API Key，本机回环也不例外。`?token=` 旧方式兼容且日志自动脱敏。
 - 不要在 Skill、日志或对话里写真实 Key；密钥放 `~/.config/llm-gateway/env` 或本机配置。

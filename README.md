@@ -83,7 +83,8 @@ quota evaluation, and analytics live under `stats/`.
   request ID, status, latency, TTFT, protocol outcome, token breakdown, and estimated cost.
   Prompts and responses are never stored.
 - **Local dashboard and admin pages**: usage KPIs, quota progress, trends, model share,
-  daily details, recent calls, model catalog, provider status, and API key self-service.
+  daily details, recent calls, model catalog, provider status, and API key self-service,
+  history, and revocation.
 - **Quotas**: daily/monthly limits by global, provider, or model scope using tokens,
   requests, or cost, with `warn` or `block` actions.
 - **180-day retention**: SQLite WAL storage with automatic cleanup, rotating logs, and
@@ -101,11 +102,13 @@ quota evaluation, and analytics live under `stats/`.
 | `POST /api/models/refresh` | Refresh the running gateway's model catalog |
 | `GET /api/stats/*` | Summary, trends, models, daily data, recent calls, quotas, storage |
 | `GET /api/admin/overview` | Non-sensitive data for admin pages |
+| `POST /api/access/apply` | Self-service API key issuance for allowlisted clients |
+| `POST /api/access/revoke` | Revoke a self-service API key by record ID |
 | `GET /dashboard` | Built-in usage and quota dashboard (same as `/`) |
 | `GET /admin/providers` | Provider protocols, endpoints, overrides, and adapters |
 | `GET /admin/models` | Unified model catalog and effective pricing |
 | `GET /admin/system` | Listen settings, cache, storage, and config paths |
-| `GET /admin/api-keys` | API key self-service page (alias: `/token`) |
+| `GET /admin/api-keys` | API key issuance, shared Custom Endpoint details, and history (alias: `/token`) |
 | `GET /health` | Health check and configured provider list |
 
 Protocol resolution order:
@@ -279,8 +282,8 @@ Management pages:
 - `/admin/providers`: provider protocols, endpoints, model overrides, and adapters.
 - `/admin/models`: unified catalog, capabilities, effective prices, and manual refresh.
 - `/admin/system`: listen settings, config, cache, and stats storage.
-- `/admin/api-keys` (alias `/token`): request an API key and view Codex, Claude Code, and
-  cURL examples.
+- `/admin/api-keys` (alias `/token`): request an API key, view Codex, Claude Code, cURL,
+  and VS Code Custom Endpoint details, and manage or revoke historical records.
 
 Stats API:
 
@@ -305,11 +308,15 @@ An example is included in `config.example.json`.
   to allowlisted clients.
 - Model calls and admin POST operations (including `/api/models/refresh`) require an API
   key when `access.user_tokens` is configured, including from loopback.
-- `/admin/api-keys` and `POST /api/access/apply` allow allowlisted clients to request a
-  key. Set `access.apply_enabled: false` to disable self-service creation.
+- `/admin/api-keys`, `POST /api/access/apply`, and `POST /api/access/revoke` allow
+  allowlisted clients to request or revoke keys. Set `access.apply_enabled: false` to
+  disable only new self-service requests.
 - Accepted credentials: `Authorization: Bearer <token>`, `x-api-key: <token>`,
   `?token=<token>`, or the gateway cookie. Dynamic keys are stored as SHA-256 hashes in
-  `~/.local/state/llm-gateway/access-tokens.json` (mode `0600`); stats store only the label.
+  `~/.local/state/llm-gateway/access-tokens.json` (mode `0600`), together with the label,
+  issuance/revocation timestamps, and an irreversible short record ID. Plaintext keys are
+  never stored. Revocation takes effect immediately while the record remains in history;
+  stats store only the label.
 
 ## Client Integration
 
@@ -343,6 +350,30 @@ export ANTHROPIC_MODEL="deepseek/deepseek-v4.1-flash"
 export CLAUDE_CODE_MAX_CONTEXT_TOKENS="1000000"
 export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT="1"
 ```
+
+VS Code (Custom Endpoint):
+
+1. Issue a dedicated key at `/admin/api-keys`; do not share one key between multiple users.
+2. Run `Chat: Manage Language Models` from the Command Palette, choose `Add Models` →
+   `Custom Endpoint`, enter the newly issued key, and prefer the `Responses` API type.
+3. Use the full API path as the model `url` and set `statefulResponses: false` in
+   `chatLanguageModels.json`. The page generates a copyable template from the current
+   origin, default model, and capabilities. If the page is opened locally, first set
+   **Public gateway address** to an address the other user can reach.
+
+Shared connection details:
+
+| Item | Value |
+| --- | --- |
+| Base URL | `http://<gateway-ip>:8787/v1` |
+| Responses | `http://<gateway-ip>:8787/v1/responses` |
+| Chat Completions | `http://<gateway-ip>:8787/v1/chat/completions` |
+| Anthropic Messages | `http://<gateway-ip>:8787/v1/messages` |
+| Authentication | `Authorization: Bearer <api-key>` or `x-api-key: <api-key>` |
+
+The Custom Endpoint model `url` must include the complete path, such as
+`/v1/responses`, not only the Base URL. Never write a plaintext key into a
+`chatLanguageModels.json` file that may be committed.
 
 ## Operations
 

@@ -521,9 +521,16 @@ class ConfigAndCatalogTests(unittest.TestCase):
             config = gw_config.Config(config_path)
             issued = config.apply_access_token("bob")
             self.assertEqual(issued["label"], "bob")
+            self.assertRegex(issued["id"], r"^[0-9a-f]{16}$")
             self.assertEqual(
                 config.match_access_token(issued["token"]), "bob"
             )
+            history = config.list_access_tokens()
+            self.assertEqual(len(history), 1)
+            self.assertEqual(history[0]["id"], issued["id"])
+            self.assertEqual(history[0]["label"], "bob")
+            self.assertEqual(history[0]["status"], "active")
+            self.assertNotIn("token_sha256", json.dumps(history))
             store_path = Path(tmp) / "access-tokens.json"
             self.assertTrue(store_path.is_file())
             stored = store_path.read_text(encoding="utf-8")
@@ -536,10 +543,45 @@ class ConfigAndCatalogTests(unittest.TestCase):
                 reloaded.match_access_token(issued["token"]), "bob"
             )
             self.assertIsNone(reloaded.match_access_token("wrong-token"))
+            revoked = reloaded.revoke_access_token(issued["id"])
+            self.assertEqual(revoked["status"], "revoked")
+            self.assertTrue(revoked["revoked_at"])
+            self.assertIsNone(reloaded.match_access_token(issued["token"]))
+            self.assertTrue(reloaded.has_access_tokens())
+            self.assertEqual(
+                reloaded.list_access_tokens()[0]["status"], "revoked"
+            )
+            again = reloaded.revoke_access_token(issued["id"])
+            self.assertEqual(again["revoked_at"], revoked["revoked_at"])
+            with self.assertRaises(ValueError):
+                reloaded.revoke_access_token("bad")
+            with self.assertRaises(LookupError):
+                reloaded.revoke_access_token("0" * 16)
+
+            after_revoke = gw_config.Config(config_path)
+            self.assertIsNone(
+                after_revoke.match_access_token(issued["token"])
+            )
+            self.assertTrue(after_revoke.has_access_tokens())
+            self.assertEqual(
+                after_revoke.list_access_tokens()[0]["status"], "revoked"
+            )
             with self.assertRaises(ValueError):
                 reloaded.apply_access_token("")
             with self.assertRaises(ValueError):
                 reloaded.apply_access_token("local")
+
+            replacement = after_revoke.apply_access_token("bob")
+            self.assertNotEqual(replacement["id"], issued["id"])
+            self.assertEqual(
+                after_revoke.match_access_token(replacement["token"]), "bob"
+            )
+            statuses = {
+                item["id"]: item["status"]
+                for item in after_revoke.list_access_tokens()
+            }
+            self.assertEqual(statuses[issued["id"]], "revoked")
+            self.assertEqual(statuses[replacement["id"]], "active")
 
             cfg["access"]["apply_enabled"] = False
             disabled_path = Path(tmp) / "config-disabled.json"
@@ -4146,6 +4188,10 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertIn("模型使用占比", dashboard)
         self.assertIn('id="pieCanvas"', dashboard)
         self.assertIn('id="dateRangeInput"', dashboard)
+        self.assertIn("toggleSelected: false", dashboard_js)
+        self.assertIn("onHide: () =>", dashboard_js)
+        self.assertIn("if (dateRangePicker !== picker) return;", dashboard_js)
+        self.assertIn('"dateRange.placeholder": "选择日期（支持单日）"', dashboard_i18n)
         self.assertIn('id="themeToggle"', dashboard)
         self.assertIn('class="table-scroll table-scroll-daily"', dashboard)
         self.assertIn('class="table-scroll table-scroll-recent"', dashboard)
@@ -4761,6 +4807,12 @@ class AccessControlTests(unittest.TestCase):
         self.assertIn('id="codexSnippet"', admin_js)
         self.assertIn('id="tokenEnvSnippet"', admin_js)
         self.assertIn('id="claudeSnippet"', admin_js)
+        self.assertIn('id="customEndpoint"', admin_js)
+        self.assertIn('id="publicOriginInput"', admin_js)
+        self.assertIn('id="vscodeConfig"', admin_js)
+        self.assertIn('id="apiKeyHistoryBody"', admin_js)
+        self.assertIn("/api/access/revoke", admin_js)
+        self.assertIn("statefulResponses: false", admin_js)
         self.assertIn('env_key = "LLM_GATEWAY_API_KEY"', admin_js)
         self.assertNotIn("experimental_bearer_token", admin_js)
 
@@ -4775,6 +4827,18 @@ class AccessControlTests(unittest.TestCase):
         )
         token = issued["token"]
         self.assertGreaterEqual(len(token), 32)
+        self.assertRegex(issued["id"], r"^[0-9a-f]{16}$")
+
+        status, _, body = gateway.get("/api/admin/overview")
+        self.assertEqual(status, 200)
+        overview = json.loads(body)
+        token_history = overview["access"]["tokens"]
+        self.assertEqual(len(token_history), 1)
+        self.assertEqual(token_history[0]["id"], issued["id"])
+        self.assertEqual(token_history[0]["status"], "active")
+        overview_body = body.decode("utf-8")
+        self.assertNotIn(token, overview_body)
+        self.assertNotIn("token_sha256", overview_body)
 
         status, _, _ = gateway.post(
             "/v1/responses",
@@ -4812,6 +4876,36 @@ class AccessControlTests(unittest.TestCase):
         stored = store_path.read_text(encoding="utf-8")
         self.assertIn("bob", stored)
         self.assertNotIn(token, stored)
+
+        status, _, _ = gateway.post(
+            "/api/access/revoke", {"id": "invalid"}
+        )
+        self.assertEqual(status, 400)
+        status, _, _ = gateway.post(
+            "/api/access/revoke", {"id": "0" * 16}
+        )
+        self.assertEqual(status, 404)
+        status, _, body = gateway.post(
+            "/api/access/revoke", {"id": issued["id"]}
+        )
+        self.assertEqual(status, 200)
+        revoked_body = json.loads(body)
+        self.assertEqual(revoked_body["token"]["status"], "revoked")
+        self.assertEqual(revoked_body["tokens"][0]["status"], "revoked")
+        self.assertNotIn(token, body.decode("utf-8"))
+
+        status, _, _ = gateway.post(
+            "/v1/responses",
+            {
+                "model": "primary/deepseek-v4.1-flash",
+                "input": "hi",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(status, 401)
+        stored_after_revoke = store_path.read_text(encoding="utf-8")
+        self.assertNotIn(token, stored_after_revoke)
+        self.assertIn("revoked_at", stored_after_revoke)
 
 
 if __name__ == "__main__":

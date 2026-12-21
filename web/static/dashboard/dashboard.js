@@ -377,16 +377,29 @@ function syncDateRange(from, to) {
     $("dateRangeInput").value = `${from} ~ ${to}`;
     return;
   }
+  dateRangePicker.clear({ silent: true });
   dateRangePicker.selectDate(
     [dayToDate(from), dayToDate(to)],
     { silent: true }
   );
 }
 
+function applyCustomDateRange(from, to) {
+  if (!from || !to) return;
+  if (from > to) [from, to] = [to, from];
+  state.range = "custom";
+  state.startDate = from;
+  state.endDate = to;
+  state.recentPage = 1;
+  updateRangeUI();
+  loadAll();
+}
+
 function initDateRangePicker() {
   if (typeof AirDatepicker === "undefined") return;
-  dateRangePicker = new AirDatepicker("#dateRangeInput", {
+  const picker = new AirDatepicker("#dateRangeInput", {
     range: true,
+    toggleSelected: false,
     locale: datePickerLocale(),
     navTitles: {
       days: (dp) => {
@@ -401,18 +414,22 @@ function initDateRangePicker() {
     offset: 8,
     autoClose: false,
     buttons: false,
-    onSelect: ({ datepicker }) => {
-      const dates = datepicker.selectedDates || [];
+    onSelect: () => {
+      const dates = picker.selectedDates || [];
       if (dates.length < 2) return;
-      state.range = "custom";
-      state.startDate = fmtDate(dates[0]);
-      state.endDate = fmtDate(dates[1]);
-      state.recentPage = 1;
-      updateRangeUI();
-      datepicker.hide();
-      loadAll();
+      applyCustomDateRange(fmtDate(dates[0]), fmtDate(dates[1]));
+      picker.hide();
+    },
+    onHide: () => {
+      if (dateRangePicker !== picker) return;
+      const dates = picker.selectedDates || [];
+      if (dates.length !== 1) return;
+      const day = fmtDate(dates[0]);
+      syncDateRange(day, day);
+      applyCustomDateRange(day, day);
     },
   });
+  dateRangePicker = picker;
   updateDateBounds();
   const initial = presetRangeDates(state.range);
   syncDateRange(initial.from, initial.to);

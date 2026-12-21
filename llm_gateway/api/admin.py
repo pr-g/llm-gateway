@@ -206,4 +206,8 @@ def build_admin_overview(
         "providers": providers_payload,
         "models": models,
         "storage": storage,
+        "access": {
+            "apply_enabled": config.access_apply_enabled,
+            "tokens": config.list_access_tokens(),
+        },
     }

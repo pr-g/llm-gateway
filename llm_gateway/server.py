@@ -269,7 +269,10 @@ class GatewayHandler(ProxyMixin, BaseHTTPRequestHandler):
             )
             return False
 
-        if method == "POST" and route == "/api/access/apply":
+        if method == "POST" and route in (
+            "/api/access/apply",
+            "/api/access/revoke",
+        ):
             return True
 
         if method == "GET" and (
@@ -493,6 +496,53 @@ class GatewayHandler(ProxyMixin, BaseHTTPRequestHandler):
             )
             issued["default_model"] = self.config.default_model
             self._send_json(201, issued)
+            return
+
+        if route == "/api/access/revoke":
+            try:
+                revoked = self.config.revoke_access_token(
+                    payload.get("id")
+                )
+            except ValueError as exc:
+                self._send_protocol_error(
+                    route,
+                    400,
+                    str(exc),
+                    error_type="invalid_request_error",
+                    code="invalid_token_id",
+                )
+                return
+            except LookupError as exc:
+                self._send_protocol_error(
+                    route,
+                    404,
+                    str(exc),
+                    error_type="invalid_request_error",
+                    code="token_not_found",
+                )
+                return
+            except Exception:
+                LOG.exception("access token revocation failed")
+                self._send_protocol_error(
+                    route,
+                    500,
+                    "failed to revoke access token",
+                    error_type="api_error",
+                    code="token_store_error",
+                )
+                return
+            LOG.info(
+                "revoked access token label=%s client=%s",
+                revoked["label"],
+                self._client_ip(),
+            )
+            self._send_json(
+                200,
+                {
+                    "token": revoked,
+                    "tokens": self.config.list_access_tokens(),
+                },
+            )
             return
 
         if route == "/api/models/refresh":

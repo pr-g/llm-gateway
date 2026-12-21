@@ -76,7 +76,7 @@ llm-gateway-service         服务控制与运维命令
 - **用量与费用统计**：记录 Provider、模型、路由、客户端、用户标签、Request ID、状态码、
   耗时、TTFT、协议结果、Token 构成与估算费用，不保存 Prompt 和回复原文。
 - **本地看板与管理页**：用量 KPI、配额进度、趋势、模型占比、每日明细、最近调用、模型
-  目录、Provider 状态与 API Key 自助申请。
+  目录、Provider 状态与 API Key 自助申请、历史和撤销。
 - **配额控制**：支持全局、Provider、模型维度的日/月限额，可按 Tokens、请求数或费用
   设置 `warn` 或 `block`。
 - **180 天滚动保留**：SQLite WAL 存储并自动清理，日志轮转，无第三方依赖。
@@ -93,11 +93,13 @@ llm-gateway-service         服务控制与运维命令
 | `POST /api/models/refresh` | 刷新运行中网关的模型目录 |
 | `GET /api/stats/*` | 汇总、趋势、模型、每日明细、最近调用、配额、存储 API |
 | `GET /api/admin/overview` | 管理页使用的非敏感配置 |
+| `POST /api/access/apply` | 白名单内自助申请 API Key |
+| `POST /api/access/revoke` | 按记录 ID 撤销自助申请的 API Key |
 | `GET /dashboard` | 内置用量与配额看板（同 `/`） |
 | `GET /admin/providers` | Provider 协议、端点、覆盖规则与 Adapter |
 | `GET /admin/models` | 统一模型目录与生效单价 |
 | `GET /admin/system` | 监听、缓存、存储与配置路径 |
-| `GET /admin/api-keys` | API Key 自助申请页（兼容 `/token`） |
+| `GET /admin/api-keys` | API Key 申请、Custom Endpoint 通用接入与历史管理（兼容 `/token`） |
 | `GET /health` | 健康检查与已配置 Provider 列表 |
 
 协议解析顺序：
@@ -262,7 +264,8 @@ python3 gateway.py --config ~/.config/llm-gateway/config.json --check
 - `/admin/providers`：Provider 协议、端点、模型覆盖与 Adapter。
 - `/admin/models`：统一目录、模型能力、生效单价与手动刷新。
 - `/admin/system`：监听、配置、缓存与统计存储。
-- `/admin/api-keys`（兼容 `/token`）：申请 API Key，并查看 Codex、Claude Code、cURL 示例。
+- `/admin/api-keys`（兼容 `/token`）：申请 API Key，查看 Codex、Claude Code、cURL 和
+  VS Code Custom Endpoint 接入信息，并管理历史记录、查看记录 ID 或撤销旧 Key。
 
 统计 API：
 
@@ -285,11 +288,12 @@ python3 gateway.py --config ~/.config/llm-gateway/config.json --check
 - 看板、`/admin/*`、统计、健康检查、模型列表等只读 GET 页面/接口对白名单内客户端开放。
 - 配置 `access.user_tokens` 后，模型调用与管理 POST（含 `/api/models/refresh`）均需
   API Key，本机回环也不例外。
-- `/admin/api-keys` 与 `POST /api/access/apply` 允许白名单内客户端自助申请 Key；
-  `access.apply_enabled: false` 可关闭申请。
+- `/admin/api-keys`、`POST /api/access/apply` 与 `POST /api/access/revoke` 允许白名单内
+  客户端自助申请或撤销 Key；`access.apply_enabled: false` 只关闭新申请。
 - 支持 `Authorization: Bearer <token>`、`x-api-key: <token>`、`?token=<token>` 或
   Cookie。动态 Key 以 SHA-256 哈希存储在
-  `~/.local/state/llm-gateway/access-tokens.json`（权限 `0600`）；统计库只记录标签。
+  `~/.local/state/llm-gateway/access-tokens.json`（权限 `0600`），同时保存标签、签发/撤销
+  时间和不可逆短 ID；不保存明文。撤销立即生效，记录继续保留在历史中；统计库只记录标签。
 
 ## 客户端接入
 
@@ -323,6 +327,28 @@ export ANTHROPIC_MODEL="deepseek/deepseek-v4.1-flash"
 export CLAUDE_CODE_MAX_CONTEXT_TOKENS="1000000"
 export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT="1"
 ```
+
+VS Code（Custom Endpoint）：
+
+1. 在 `/admin/api-keys` 为对方单独签发 Key；不要把同一个 Key 发给多人。
+2. 在 VS Code 命令面板执行 `Chat: Manage Language Models`，选择 `Add Models` →
+   `Custom Endpoint`，填入刚签发的 Key，API 类型优先选 `Responses`。
+3. 将模型 `url` 填为完整接口路径，并在 `chatLanguageModels.json` 中设置
+   `statefulResponses: false`；页面会按当前服务地址、默认模型和能力生成可复制模板。
+   若从本机打开页面，先在“对外访问地址”填入对方可访问的网关地址。
+
+通用接入信息：
+
+| 项目 | 值 |
+| --- | --- |
+| Base URL | `http://<gateway-ip>:8787/v1` |
+| Responses | `http://<gateway-ip>:8787/v1/responses` |
+| Chat Completions | `http://<gateway-ip>:8787/v1/chat/completions` |
+| Anthropic Messages | `http://<gateway-ip>:8787/v1/messages` |
+| 认证 | `Authorization: Bearer <api-key>` 或 `x-api-key: <api-key>` |
+
+Custom Endpoint 的模型 `url` 必须包含 `/v1/responses` 等完整路径，不能只填 Base URL。
+不要把明文 Key 写入可能提交的 `chatLanguageModels.json`。
 
 ## 运维命令
 
