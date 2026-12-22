@@ -4,7 +4,7 @@ import copy
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .routing import matches_model_pattern, normalize_protocol
 
@@ -457,7 +457,6 @@ def parse_provider_dict(item: dict[str, Any]) -> ProviderSpec | None:
 
 def build_static_provider_catalog_entries(
     provider: ProviderSpec,
-    format_namespaced_display: Callable[[str, str], str],
     discovered_models: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     prefix = provider.prefix or (
@@ -530,9 +529,7 @@ def build_static_provider_catalog_entries(
             or model_id
         ).strip()
         entry["slug"] = slug
-        entry["display_name"] = format_namespaced_display(
-            provider.display_name, raw_display
-        )
+        entry["display_name"] = slug
         entry["description"] = str(
             discovered.get("description")
             or (static_item or {}).get("description")

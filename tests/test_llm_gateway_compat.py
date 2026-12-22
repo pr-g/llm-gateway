@@ -302,19 +302,17 @@ class ProviderCompatibilityTests(unittest.TestCase):
         self.assertEqual(
             by_slug["primary/deepseek-v4.1-flash"]["visibility"], "list"
         )
-        self.assertTrue(
-            by_slug["primary/deepseek-v4.1-flash"]["display_name"].startswith(
-                "Primary · "
-            )
+        self.assertEqual(
+            by_slug["primary/deepseek-v4.1-flash"]["display_name"],
+            "primary/deepseek-v4.1-flash",
         )
         self.assertIn("secondary/deepseek-v4.1-flash", by_slug)
         self.assertEqual(
             by_slug["secondary/deepseek-v4.1-flash"]["visibility"], "list"
         )
-        self.assertTrue(
-            by_slug["secondary/deepseek-v4.1-flash"]["display_name"].startswith(
-                "Secondary · "
-            )
+        self.assertEqual(
+            by_slug["secondary/deepseek-v4.1-flash"]["display_name"],
+            "secondary/deepseek-v4.1-flash",
         )
         self.assertEqual(
             by_slug["legacy/deepseek-v4.1-flash"]["visibility"],

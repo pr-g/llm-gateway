@@ -22,8 +22,6 @@ from .providers import ProviderSpec, build_static_provider_catalog_entries
 from .routing import (
     expand_extra_model_aliases,
     format_description,
-    format_display_name,
-    format_namespaced_display_name,
     is_model_excluded,
 )
 
@@ -94,11 +92,7 @@ def build_codex_catalog(
         entry["slug"] = slug
         visibility = str(item.get("visibility") or "list").strip()
         entry["visibility"] = visibility or "list"
-        entry["display_name"] = str(
-            item.get("display_name")
-            or prior.get("display_name")
-            or format_display_name(slug)
-        )
+        entry["display_name"] = slug
         entry["description"] = str(
             item.get("description")
             or prior.get("description")
@@ -119,6 +113,7 @@ def build_codex_catalog(
             ):
                 continue
             entry = copy.deepcopy(prior)
+            entry["display_name"] = slug
             entry["visibility"] = "list"
             merged.append(entry)
 
@@ -321,6 +316,8 @@ class CatalogSyncer:
             if not slug or slug in seen:
                 return
             seen.add(slug)
+            entry["slug"] = slug
+            entry["display_name"] = slug
             entries.append(entry)
 
         for item in models:
@@ -338,7 +335,6 @@ class CatalogSyncer:
                 expanded = expand_extra_model_aliases(
                     item,
                     provider.model_prefix_aliases,
-                    provider.display_name,
                     self.config.hide_legacy_model_names,
                 )
                 for entry in expanded:
@@ -352,10 +348,6 @@ class CatalogSyncer:
             slug = str(entry.get("slug") or "").strip()
             if provider.prefix and not slug.startswith(provider.prefix):
                 entry["slug"] = f"{provider.prefix}{slug}"
-                entry["display_name"] = format_namespaced_display_name(
-                    provider.display_name,
-                    str(entry.get("display_name") or slug),
-                )
             entry["visibility"] = str(entry.get("visibility") or "list")
             add_entry(entry)
         return entries
@@ -382,7 +374,6 @@ class CatalogSyncer:
                 discovered.append(entry)
         return build_static_provider_catalog_entries(
             provider,
-            format_namespaced_display_name,
             discovered,
         )
 
@@ -407,6 +398,8 @@ class CatalogSyncer:
             ]
             if not entries:
                 continue
+            for entry in entries:
+                entry["display_name"] = str(entry.get("slug") or "").strip()
             self.provider_cache[provider.id] = ProviderModelCache(
                 models=entries,
                 source_url=str(item.get("source_url") or ""),
@@ -489,7 +482,6 @@ class CatalogSyncer:
         if not cache.models and provider.static_models:
             static_entries = build_static_provider_catalog_entries(
                 provider,
-                format_namespaced_display_name,
                 [],
             )
             if static_entries:

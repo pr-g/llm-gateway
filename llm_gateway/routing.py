@@ -47,13 +47,6 @@ def route_for_protocol(protocol: str) -> str:
     return PROTOCOL_ROUTES.get(normalize_protocol(protocol), "")
 
 
-def format_display_name(slug: str, raw_name: str | None = None) -> str:
-    candidate = (raw_name or "").strip()
-    if candidate and " " in candidate:
-        return candidate.replace(" ", "-")
-    return candidate or slug
-
-
 def format_description(
     slug: str, raw_description: str | None = None, raw_name: str | None = None
 ) -> str:
@@ -63,16 +56,6 @@ def format_description(
         label = name or slug
         return f"{label} coding model."
     return desc
-
-
-def format_namespaced_display_name(display_prefix: str, display_name: str) -> str:
-    prefix = display_prefix.strip()
-    name = display_name.strip()
-    if not prefix:
-        return name
-    if name.startswith(f"{prefix} · ") or name.startswith(f"{prefix}/"):
-        return name
-    return f"{prefix} · {name}" if name else prefix
 
 
 def is_model_excluded(model_id: str, excluded_models: set[str]) -> bool:
@@ -90,13 +73,13 @@ def is_model_excluded(model_id: str, excluded_models: set[str]) -> bool:
 def expand_extra_model_aliases(
     item: dict[str, object],
     prefix_aliases: dict[str, str],
-    display_prefix: str,
     hide_legacy: bool,
 ) -> list[dict[str, object]]:
     slug = str(item.get("slug") or "").strip()
     if not slug:
         return []
     original = copy.deepcopy(item)
+    original["display_name"] = slug
     if not prefix_aliases:
         return [original]
 
@@ -111,9 +94,7 @@ def expand_extra_model_aliases(
             continue
         alias = copy.deepcopy(item)
         alias["slug"] = f"{exposed_prefix}{rest}"
-        alias["display_name"] = format_namespaced_display_name(
-            display_prefix, str(item.get("display_name") or rest)
-        )
+        alias["display_name"] = alias["slug"]
         alias["visibility"] = "list"
         aliases.append(alias)
 

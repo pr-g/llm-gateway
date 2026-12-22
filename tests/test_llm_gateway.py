@@ -2660,7 +2660,6 @@ class UsageStatsUnitTests(unittest.TestCase):
         )
         entries = gw_providers.build_static_provider_catalog_entries(
             provider,
-            gw_routing.format_namespaced_display_name,
             [
                 {
                     "id": "deepseek-flash",
@@ -2681,7 +2680,7 @@ class UsageStatsUnitTests(unittest.TestCase):
         entry = entries[0]
         self.assertEqual(entry["slug"], "deepseek/deepseek-flash")
         self.assertEqual(
-            entry["display_name"], "DeepSeek · DeepSeek-V4.1-Flash"
+            entry["display_name"], "deepseek/deepseek-flash"
         )
         self.assertEqual(entry["context_window"], 1048576)
         self.assertEqual(entry["max_context_window"], 1048576)
@@ -2705,7 +2704,6 @@ class UsageStatsUnitTests(unittest.TestCase):
         )
         discovered = gw_providers.build_static_provider_catalog_entries(
             provider,
-            gw_routing.format_namespaced_display_name,
             [
                 {
                     "id": "deepseek-flash",
@@ -2721,7 +2719,6 @@ class UsageStatsUnitTests(unittest.TestCase):
 
         fallback = gw_providers.build_static_provider_catalog_entries(
             provider,
-            gw_routing.format_namespaced_display_name,
             [],
         )
         self.assertEqual(
@@ -2755,6 +2752,72 @@ class UsageStatsUnitTests(unittest.TestCase):
         )
         self.assertEqual(entry["default_reasoning_level"], "high")
         self.assertTrue(entry["supports_parallel_tool_calls"])
+
+    def test_provider_cache_uses_model_slug_as_display_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_path = root / "models.cache.json"
+            cache_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "providers": {
+                            "sub2api": {
+                                "models": [
+                                    {
+                                        "slug": "sub2api/DeepSeek-Flash",
+                                        "display_name": (
+                                            "Sub2API MiniMax · DeepSeek-Flash"
+                                        ),
+                                        "visibility": "list",
+                                    }
+                                ],
+                                "source_url": (
+                                    "http://127.0.0.1:1/v1/models"
+                                ),
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config_path = root / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "listen": {
+                            "host": "127.0.0.1",
+                            "port": _free_port(),
+                        },
+                        "codex_catalog_path": str(root / "models.llm.json"),
+                        "model_cache_path": str(cache_path),
+                        "providers": [
+                            {
+                                "id": "sub2api",
+                                "display_name": "Sub2API",
+                                "prefix": "sub2api/",
+                                "base_url": "http://127.0.0.1:1/v1",
+                                "models_url": (
+                                    "http://127.0.0.1:1/v1/models"
+                                ),
+                            }
+                        ],
+                        "stats": {"enabled": False},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            syncer = gw_catalog.CatalogSyncer(gw_config.Config(config_path))
+            with mock.patch.object(
+                gw_catalog.urllib.request,
+                "urlopen",
+                side_effect=OSError("upstream down"),
+            ), mock.patch.object(gw_catalog.LOG, "warning"):
+                catalog = syncer.sync(force=True)
+            self.assertEqual(
+                catalog["models"][0]["display_name"],
+                "sub2api/DeepSeek-Flash",
+            )
 
     def test_provider_cache_persists_and_survives_fetch_failure(self):
         class _Response:
@@ -4165,7 +4228,7 @@ class EndToEndGatewayTests(unittest.TestCase):
         )
         deepseek_chat = by_slug["deepseek/deepseek-chat"]
         self.assertEqual(
-            deepseek_chat["display_name"], "DeepSeek · DeepSeek-Chat"
+            deepseek_chat["display_name"], "deepseek/deepseek-chat"
         )
         self.assertEqual(deepseek_chat["context_window"], 1048576)
         self.assertEqual(deepseek_chat["max_context_window"], 1048576)

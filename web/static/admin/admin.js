@@ -331,11 +331,16 @@ function reasoningText(levels) {
 function shortModelName(model) {
   let name = String(model.display_name || model.slug || '').trim();
   for (const provider of [model.provider_name, model.provider]) {
-    const prefix = `${String(provider || '').trim()} · `;
-    if (prefix.length > 3 && name.toLowerCase().startsWith(prefix.toLowerCase())) {
-      name = name.slice(prefix.length);
-      break;
+    const providerName = String(provider || '').trim();
+    if (!providerName) continue;
+    for (const separator of ['/', ' · ']) {
+      const prefix = `${providerName}${separator}`;
+      if (name.toLowerCase().startsWith(prefix.toLowerCase())) {
+        name = name.slice(prefix.length);
+        break;
+      }
     }
+    if (name) break;
   }
   return name || model.slug || '-';
 }
