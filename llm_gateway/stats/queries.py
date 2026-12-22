@@ -712,6 +712,28 @@ class StatsQueryMixin:
             months.reverse()
             return months
 
+        if granularity == "hour":
+            start_dt = datetime.datetime.combine(
+                datetime.date.fromisoformat(from_day),
+                datetime.time.min,
+            )
+            end_date = datetime.date.fromisoformat(to_day)
+            now_dt = datetime.datetime.fromtimestamp(time.time())
+            if end_date >= now_dt.date():
+                end_dt = now_dt.replace(
+                    minute=0, second=0, microsecond=0
+                )
+            else:
+                end_dt = datetime.datetime.combine(
+                    end_date, datetime.time(23, 0)
+                )
+            buckets: list[str] = []
+            cursor = start_dt
+            while cursor <= end_dt:
+                buckets.append(cursor.strftime("%Y-%m-%d %H:00"))
+                cursor += datetime.timedelta(hours=1)
+            return buckets
+
         start = datetime.date.fromisoformat(from_day)
         end = datetime.date.fromisoformat(to_day)
         days_count = (end - start).days + 1
@@ -732,7 +754,18 @@ class StatsQueryMixin:
         start_date: str = "",
         end_date: str = "",
     ) -> dict[str, Any]:
-        gran = "month" if granularity == "month" else "day"
+        gran = (
+            "month"
+            if granularity == "month"
+            else "hour"
+            if granularity == "hour"
+            else "day"
+        )
+        bucket_expr = (
+            "strftime('%Y-%m-%d %H:00', ts, 'unixepoch', 'localtime')"
+            if gran == "hour"
+            else gran
+        )
         additive_metrics = {"tokens", "requests", "cost"}
         performance_metrics = {
             "duration",
@@ -793,15 +826,15 @@ class StatsQueryMixin:
                 rows = conn.execute(
                     f"""
                     SELECT
-                        {gran} AS bucket,
+                        {bucket_expr} AS bucket,
                         COALESCE(SUM(uncached_input_tokens), 0) AS uncached,
                         COALESCE(SUM(cache_read_tokens), 0)
                             + COALESCE(SUM(cache_write_tokens), 0) AS cached,
                         COALESCE(SUM(output_tokens), 0) AS output
                     FROM usage_events
                     WHERE {where}
-                    GROUP BY {gran}
-                    ORDER BY {gran} ASC
+                    GROUP BY {bucket_expr}
+                    ORDER BY {bucket_expr} ASC
                     """,
                     params,
                 ).fetchall()
@@ -882,14 +915,14 @@ class StatsQueryMixin:
                 rows = conn.execute(
                     f"""
                     SELECT
-                        {gran} AS bucket,
+                        {bucket_expr} AS bucket,
                         {grp} AS grp,
                         COALESCE({numerator_expr}, 0) AS numerator,
                         COALESCE({denominator_expr}, 0) AS denominator
                     FROM usage_events
                     WHERE {where}
-                    GROUP BY {gran}, {grp}
-                    ORDER BY {gran} ASC
+                    GROUP BY {bucket_expr}, {grp}
+                    ORDER BY {bucket_expr} ASC
                     """,
                     params,
                 ).fetchall()
@@ -1005,11 +1038,11 @@ class StatsQueryMixin:
         try:
             rows = conn.execute(
                 f"""
-                SELECT {gran} AS bucket, {grp} AS grp, {value_expr} AS val
+                SELECT {bucket_expr} AS bucket, {grp} AS grp, {value_expr} AS val
                 FROM usage_events
                 WHERE {where}
-                GROUP BY {gran}, {grp}
-                ORDER BY {gran} ASC
+                GROUP BY {bucket_expr}, {grp}
+                ORDER BY {bucket_expr} ASC
                 """,
                 params,
             ).fetchall()

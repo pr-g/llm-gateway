@@ -957,6 +957,88 @@ class UsageStatsUnitTests(unittest.TestCase):
             )
             self.assertEqual(breakdown["totals"], [170])
 
+    def test_hourly_timeseries_buckets_and_metrics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = gw_stats.StatsStore(
+                Path(tmp) / "usage.db",
+                pricing=gw_stats.PricingTable({"models": {}}),
+                enabled=True,
+            )
+            self.addCleanup(store.close)
+
+            def record(
+                ts: float,
+                status: int,
+                duration_ms: int,
+                ttft_ms: int,
+                input_tokens: int,
+                cache_read_tokens: int,
+                output_tokens: int,
+            ) -> None:
+                store.record(
+                    provider="deepseek",
+                    canonical_model="deepseek/deepseek-chat",
+                    upstream_model="deepseek-chat",
+                    route="/v1/responses",
+                    client="codex",
+                    status=status,
+                    duration_ms=duration_ms,
+                    metrics=gw_stats.UsageMetrics(
+                        input_tokens=input_tokens,
+                        uncached_input_tokens=input_tokens,
+                        cache_read_tokens=cache_read_tokens,
+                        output_tokens=output_tokens,
+                        total_tokens=input_tokens + output_tokens,
+                        ttft_ms=ttft_ms,
+                    ),
+                    ts=ts,
+                )
+
+            now_hour = datetime.datetime.now().replace(
+                minute=0, second=0, microsecond=0
+            )
+            current_hour = now_hour.strftime("%Y-%m-%d %H:00")
+            previous_hour = (
+                now_hour - datetime.timedelta(hours=1)
+            ).strftime("%Y-%m-%d %H:00")
+            record(now_hour.timestamp() + 60, 200, 400, 100, 100, 20, 40)
+            record(now_hour.timestamp() + 120, 500, 200, 50, 20, 0, 10)
+            record(now_hour.timestamp() - 3540, 200, 600, 200, 10, 10, 5)
+            store.flush()
+
+            duration = store.query_timeseries(
+                "7d", "hour", "duration", "provider"
+            )
+            self.assertEqual(duration["granularity"], "hour")
+            self.assertIn(current_hour, duration["buckets"])
+            self.assertIn(previous_hour, duration["buckets"])
+            values = dict(zip(duration["buckets"], duration["totals"]))
+            self.assertEqual(values[current_hour], 300)
+            self.assertEqual(values[previous_hour], 600)
+
+            success = store.query_timeseries(
+                "7d", "hour", "success_rate", "provider"
+            )
+            success_values = dict(
+                zip(success["buckets"], success["totals"])
+            )
+            self.assertEqual(success_values[current_hour], 50)
+            self.assertEqual(success_values[previous_hour], 100)
+
+            cache = store.query_timeseries(
+                "7d", "hour", "cache_hit_rate", "provider"
+            )
+            cache_values = dict(zip(cache["buckets"], cache["totals"]))
+            self.assertEqual(cache_values[current_hour], 16.67)
+            self.assertEqual(cache_values[previous_hour], 100)
+
+            tokens = store.query_timeseries(
+                "7d", "hour", "tokens", "provider"
+            )
+            token_values = dict(zip(tokens["buckets"], tokens["totals"]))
+            self.assertEqual(token_values[current_hour], 170)
+            self.assertEqual(token_values[previous_hour], 15)
+
     def test_usage_tap_parses_responses_sse(self):
         tap = gw_stats.UsageTap(
             "/v1/responses", "text/event-stream", time.time()
@@ -5069,6 +5151,9 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertIn('id="perfLatencyCanvas"', dashboard)
         self.assertIn('id="perfQualityCanvas"', dashboard)
         self.assertIn('perfRange: "30d"', dashboard_js)
+        self.assertIn('id="perfGranularitySel"', dashboard)
+        self.assertIn('granularity: state.perfGranularity', dashboard_js)
+        self.assertIn('"gran.hour"', dashboard_i18n)
         self.assertIn('id="monthProjectedTokens"', dashboard)
         self.assertIn('id="monthSuccessRate"', dashboard)
         self.assertIn('id="monthAvgDuration"', dashboard)

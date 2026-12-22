@@ -2,6 +2,7 @@ const state = {
   range: "today",
   trendRange: "7d",
   perfRange: "30d",
+  perfGranularity: "day",
   startDate: "",
   endDate: "",
   retentionDays: 180,
@@ -459,7 +460,7 @@ function rebuildDateRangePicker() {
 function fetchPerformance() {
   const base = {
     range: state.perfRange,
-    granularity: "day",
+    granularity: state.perfGranularity,
     group_by: "provider",
   };
   return Promise.all([
@@ -1774,6 +1775,10 @@ function bindControls() {
     $("perfRangeSeg").querySelectorAll("button").forEach((b) => {
       b.classList.toggle("active", b === btn);
     });
+    loadPerformance();
+  });
+  $("perfGranularitySel").addEventListener("change", (evt) => {
+    state.perfGranularity = evt.target.value;
     loadPerformance();
   });
   $("providerSel").addEventListener("change", (evt) => {
