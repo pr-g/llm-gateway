@@ -16,9 +16,15 @@ from .constants import (
     CATALOG_DEFAULTS,
     LOG,
     MODEL_METADATA_FIELDS,
-    REASONING_LEVEL_DESCRIPTIONS,
 )
-from .providers import ProviderSpec, build_static_provider_catalog_entries
+from .model_metadata import (
+    apply_model_metadata,
+)
+from .providers import (
+    ProviderSpec,
+    apply_provider_model_defaults,
+    build_static_provider_catalog_entries,
+)
 from .routing import (
     expand_extra_model_aliases,
     format_description,
@@ -146,34 +152,10 @@ class CatalogSyncer:
         return max(30, self.config.catalog_refresh_interval_sec or 300)
 
     @staticmethod
-    def _normalize_reasoning_levels(value: object) -> list[dict[str, str]]:
-        if not isinstance(value, list):
-            return []
-        levels: list[dict[str, str]] = []
-        seen: set[str] = set()
-        for item in value:
-            if isinstance(item, str):
-                effort = item.strip().lower()
-                description = REASONING_LEVEL_DESCRIPTIONS.get(effort, "")
-            elif isinstance(item, dict):
-                effort = str(item.get("effort") or "").strip().lower()
-                description = str(
-                    item.get("description")
-                    or REASONING_LEVEL_DESCRIPTIONS.get(effort, "")
-                ).strip()
-            else:
-                continue
-            if not effort or effort in seen:
-                continue
-            seen.add(effort)
-            levels.append(
-                {"effort": effort, "description": description}
-            )
-        return levels
-
-    @staticmethod
     def _normalize_provider_model(
         item: dict[str, Any],
+        adapter: str = "auto",
+        field_map: dict[str, tuple[str, ...]] | None = None,
     ) -> dict[str, Any] | None:
         model_id = str(item.get("id") or item.get("slug") or "").strip()
         if not model_id:
@@ -184,8 +166,11 @@ class CatalogSyncer:
                 if key in ("id", "slug", "priority"):
                     continue
                 entry[key] = copy.deepcopy(value)
+            apply_model_metadata(entry, adapter, field_map)
             return entry
 
+        limit_source = dict(item)
+        apply_model_metadata(limit_source, adapter, field_map)
         entry = {"id": model_id}
         display_name = item.get("display_name") or item.get("name")
         if display_name:
@@ -212,15 +197,13 @@ class CatalogSyncer:
             "max_context_window",
             "max_output_tokens",
         ):
-            value = item.get(key)
+            value = limit_source.get(key)
             if (
                 isinstance(value, int)
                 and not isinstance(value, bool)
                 and value > 0
             ):
                 entry[key] = value
-        if "context_window" in entry and "max_context_window" not in entry:
-            entry["max_context_window"] = entry["context_window"]
         for key in ("input_modalities", "output_modalities"):
             modalities = item.get(key)
             if not isinstance(modalities, list):
@@ -233,21 +216,13 @@ class CatalogSyncer:
             if cleaned:
                 entry[key] = cleaned
 
-        levels = CatalogSyncer._normalize_reasoning_levels(
-            item.get("supported_reasoning_levels")
-        )
-        effort = item.get("effort")
-        if not levels and isinstance(effort, dict):
-            levels = CatalogSyncer._normalize_reasoning_levels(
-                effort.get("supported_levels")
-            )
-        if levels:
-            entry["supported_reasoning_levels"] = levels
-        default_level = item.get("default_reasoning_level")
-        if not default_level and isinstance(effort, dict):
-            default_level = effort.get("default_level")
-        if isinstance(default_level, str) and default_level.strip():
-            entry["default_reasoning_level"] = default_level.strip().lower()
+        for key in (
+            "supported_reasoning_levels",
+            "default_reasoning_level",
+        ):
+            value = limit_source.get(key)
+            if value:
+                entry[key] = copy.deepcopy(value)
         return entry
 
     def _fetch_json(
@@ -315,6 +290,11 @@ class CatalogSyncer:
             slug = str(entry.get("slug") or "").strip()
             if not slug or slug in seen:
                 return
+            apply_model_metadata(
+                entry,
+                provider.model_metadata_adapter,
+                provider.model_metadata_fields,
+            )
             seen.add(slug)
             entry["slug"] = slug
             entry["display_name"] = slug
@@ -369,7 +349,11 @@ class CatalogSyncer:
         for item in raw_models:
             if not isinstance(item, dict):
                 continue
-            entry = self._normalize_provider_model(item)
+            entry = self._normalize_provider_model(
+                item,
+                provider.model_metadata_adapter,
+                provider.model_metadata_fields,
+            )
             if entry is not None:
                 discovered.append(entry)
         return build_static_provider_catalog_entries(
@@ -503,12 +487,14 @@ class CatalogSyncer:
         seen: set[str] = set()
         for provider in self.config.providers:
             cache = self._refresh_provider_cache(provider, force=force)
-            for entry in cache.models:
+            entries = copy.deepcopy(cache.models)
+            apply_provider_model_defaults(provider, entries)
+            for entry in entries:
                 slug = str(entry.get("slug") or "").strip()
                 if not slug or slug in seen:
                     continue
                 seen.add(slug)
-                collected.append(copy.deepcopy(entry))
+                collected.append(entry)
         return collected
 
     def _load_json(self, path: Path) -> dict[str, object] | None:

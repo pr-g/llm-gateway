@@ -7,6 +7,12 @@ import uuid
 from typing import Any
 
 from ..errors import UnsupportedFeatureError
+from ..reasoning import (
+    ReasoningProfile,
+    extract_reasoning_effort,
+    normalize_reasoning_effort,
+    resolve_reasoning_profile,
+)
 from .tools import (
     ChatToolBinding,
     _convert_chat_tool_definition,
@@ -225,10 +231,11 @@ def _extract_reasoning_text(item: dict[str, Any]) -> str:
 def responses_to_chat_completions(
     payload: dict[str, Any],
     model: str,
-    profile: str = "deepseek",
+    profile: ReasoningProfile | str | dict[str, Any] = "deepseek",
     tool_bindings: dict[str, ChatToolBinding] | None = None,
 ) -> dict[str, Any]:
     _validate_responses_for_chat(payload)
+    resolved_profile = resolve_reasoning_profile(profile)
     bindings = (
         tool_bindings
         if tool_bindings is not None
@@ -240,7 +247,7 @@ def responses_to_chat_completions(
 
     def set_reasoning(message: dict[str, Any]) -> None:
         if (
-            profile == "deepseek"
+            resolved_profile.reasoning_content
             and pending_reasoning
             and not message.get("reasoning_content")
         ):
@@ -392,31 +399,12 @@ def responses_to_chat_completions(
     elif isinstance(payload.get("max_tokens"), int) and payload["max_tokens"] > 0:
         chat_payload["max_tokens"] = payload["max_tokens"]
 
-    reasoning = payload.get("reasoning")
-    if isinstance(reasoning, dict):
-        effort = str(reasoning.get("effort") or "").strip().lower()
-        if profile == "deepseek":
-            mapped_effort = {
-                "none": "none",
-                "minimal": "low",
-                "low": "low",
-                "medium": "high",
-                "high": "high",
-                "xhigh": "high",
-                "max": "max",
-                "ultra": "max",
-            }.get(effort)
-        else:
-            mapped_effort = effort if effort in (
-                "none",
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-            ) else ""
-        if mapped_effort:
-            chat_payload["reasoning_effort"] = mapped_effort
+    effort = extract_reasoning_effort(payload)
+    if not effort:
+        effort = resolved_profile.default_effort
+    mapped_effort = normalize_reasoning_effort(effort, resolved_profile)
+    if mapped_effort:
+        chat_payload["reasoning_effort"] = mapped_effort
 
     for field_name in ("temperature", "top_p", "stop", "seed", "parallel_tool_calls"):
         if payload.get(field_name) is not None:

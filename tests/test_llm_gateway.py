@@ -72,6 +72,7 @@ class _PrimaryUpstream(BaseHTTPRequestHandler):
     received_models: list[str] = []
     received_auth: list[str] = []
     received_paths: list[str] = []
+    received_bodies: list[dict] = []
 
     def log_message(self, *args: object) -> None:
         pass
@@ -129,6 +130,7 @@ class _PrimaryUpstream(BaseHTTPRequestHandler):
         self.received_paths.append(self.path)
         self.received_models.append(str(body.get("model") or ""))
         self.received_auth.append(self.headers.get("Authorization", ""))
+        self.received_bodies.append(body)
 
         usage = {
             "input_tokens": 100,
@@ -2691,6 +2693,61 @@ class UsageStatsUnitTests(unittest.TestCase):
             ["low", "high", "max"],
         )
 
+    def test_discovered_vendor_limits_override_static_metadata(self):
+        provider = gw_providers.ProviderSpec(
+            id="openrouter",
+            display_name="OpenRouter",
+            kind="http",
+            prefix="openrouter/",
+            static_models=[
+                {
+                    "id": "shared",
+                    "context_window": 1000,
+                    "max_output_tokens": 1000,
+                }
+            ],
+        )
+        entries = gw_providers.build_static_provider_catalog_entries(
+            provider,
+            [
+                {
+                    "id": "shared",
+                    "context_length": 200000,
+                    "top_provider": {"max_completion_tokens": 8192},
+                }
+            ],
+        )
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["context_window"], 200000)
+        self.assertEqual(entries[0]["max_context_window"], 200000)
+        self.assertEqual(entries[0]["max_output_tokens"], 8192)
+
+    def test_catalog_reasoning_metadata_normalizes_aliases(self):
+        provider = gw_providers.ProviderSpec(
+            id="custom",
+            display_name="Custom",
+            kind="http",
+            prefix="custom/",
+        )
+        entries = gw_catalog.CatalogSyncer._normalize_catalog_models(
+            None,
+            provider,
+            [
+                {
+                    "slug": "custom/MiniMax-M4",
+                    "effort": {
+                        "supported_levels": ["low", "high", "max"],
+                        "default_level": "max",
+                    },
+                }
+            ],
+        )
+        self.assertEqual(
+            [item["effort"] for item in entries[0]["supported_reasoning_levels"]],
+            ["low", "high", "max"],
+        )
+        self.assertEqual(entries[0]["default_reasoning_level"], "max")
+
     def test_discovered_models_replace_stale_static_models(self):
         provider = gw_providers.ProviderSpec(
             id="deepseek",
@@ -2753,6 +2810,523 @@ class UsageStatsUnitTests(unittest.TestCase):
         self.assertEqual(entry["default_reasoning_level"], "high")
         self.assertTrue(entry["supports_parallel_tool_calls"])
 
+    def test_normalize_provider_model_maps_context_aliases(self):
+        cases = [
+            (
+                {
+                    "id": "openrouter",
+                    "context_length": 200000,
+                    "top_provider": {"max_completion_tokens": 8192},
+                },
+                200000,
+                8192,
+            ),
+            (
+                {
+                    "id": "openrouter-top",
+                    "top_provider": {
+                        "context_length": 500000,
+                        "max_completion_tokens": 32000,
+                    },
+                },
+                500000,
+                32000,
+            ),
+            (
+                {
+                    "id": "anthropic",
+                    "max_input_tokens": 200000,
+                    "max_tokens": 8192,
+                },
+                200000,
+                8192,
+            ),
+            (
+                {
+                    "id": "gemini",
+                    "inputTokenLimit": 1000000,
+                    "outputTokenLimit": 65536,
+                },
+                1000000,
+                65536,
+            ),
+            (
+                {
+                    "id": "gemini-snake",
+                    "input_token_limit": 1000000,
+                    "output_token_limit": 65536,
+                },
+                1000000,
+                65536,
+            ),
+            (
+                {"id": "mistral", "max_context_length": 128000},
+                128000,
+                None,
+            ),
+            (
+                {"id": "together", "context_length": 64000},
+                64000,
+                None,
+            ),
+            (
+                {"id": "fireworks", "contextLength": 131072},
+                131072,
+                None,
+            ),
+            (
+                {"id": "xai", "max_prompt_length": 262144},
+                262144,
+                None,
+            ),
+        ]
+        for item, context_window, max_output_tokens in cases:
+            with self.subTest(model=item["id"]):
+                entry = gw_catalog.CatalogSyncer._normalize_provider_model(
+                    item
+                )
+                self.assertEqual(entry["context_window"], context_window)
+                self.assertEqual(
+                    entry["max_context_window"], context_window
+                )
+                if max_output_tokens is None:
+                    self.assertNotIn("max_output_tokens", entry)
+                else:
+                    self.assertEqual(
+                        entry["max_output_tokens"], max_output_tokens
+                    )
+
+    def test_normalize_provider_model_prefers_canonical_token_limits(self):
+        entry = gw_catalog.CatalogSyncer._normalize_provider_model(
+            {
+                "id": "canonical",
+                "context_window": 1048576,
+                "context_length": 1000,
+                "max_output_tokens": 393216,
+                "max_tokens": 2048,
+            }
+        )
+        self.assertEqual(entry["context_window"], 1048576)
+        self.assertEqual(entry["max_context_window"], 1048576)
+        self.assertEqual(entry["max_output_tokens"], 393216)
+
+        mirrored = gw_catalog.CatalogSyncer._normalize_provider_model(
+            {"id": "mirrored", "max_context_window": 500000}
+        )
+        self.assertEqual(mirrored["context_window"], 500000)
+        self.assertEqual(mirrored["max_context_window"], 500000)
+
+    def test_model_metadata_adapters_are_isolated_per_provider(self):
+        item = {
+            "id": "mixed",
+            "context_length": 200000,
+            "top_provider": {"max_completion_tokens": 8192},
+            "max_input_tokens": 100000,
+            "max_tokens": 4096,
+        }
+        anthropic = gw_catalog.CatalogSyncer._normalize_provider_model(
+            item, "anthropic"
+        )
+        self.assertEqual(anthropic["context_window"], 100000)
+        self.assertEqual(anthropic["max_context_window"], 100000)
+        self.assertEqual(anthropic["max_output_tokens"], 4096)
+
+        openrouter = gw_catalog.CatalogSyncer._normalize_provider_model(
+            item, "openrouter"
+        )
+        self.assertEqual(openrouter["context_window"], 200000)
+        self.assertEqual(openrouter["max_output_tokens"], 8192)
+
+        gemini = gw_catalog.CatalogSyncer._normalize_provider_model(
+            item, "gemini"
+        )
+        self.assertNotIn("context_window", gemini)
+        self.assertNotIn("max_output_tokens", gemini)
+
+        auto = gw_catalog.CatalogSyncer._normalize_provider_model(item)
+        self.assertEqual(auto["context_window"], 200000)
+        self.assertEqual(auto["max_output_tokens"], 8192)
+
+    def test_model_metadata_adapter_resolution(self):
+        openrouter = gw_providers.parse_provider_dict(
+            {
+                "id": "openrouter",
+                "base_url": "http://openrouter.invalid/v1",
+            }
+        )
+        self.assertEqual(openrouter.model_metadata_adapter, "openrouter")
+
+        custom = gw_providers.parse_provider_dict(
+            {
+                "id": "custom",
+                "base_url": "http://custom.invalid/v1",
+            }
+        )
+        self.assertEqual(custom.model_metadata_adapter, "auto")
+
+        explicit = gw_providers.parse_provider_dict(
+            {
+                "id": "custom",
+                "base_url": "http://custom.invalid/v1",
+                "model_metadata_adapter": "openrouter",
+            }
+        )
+        self.assertEqual(explicit.model_metadata_adapter, "openrouter")
+
+    def test_model_metadata_field_map_is_configurable(self):
+        provider = gw_providers.parse_provider_dict(
+            {
+                "id": "custom",
+                "base_url": "http://custom.invalid/v1",
+                "model_metadata": {
+                    "adapter": "auto",
+                    "fields": {
+                        "context_window": ["contextWindow", "context_length"],
+                        "max_output_tokens": ["maxOutputTokens"],
+                        "supported_reasoning_levels": [
+                            "effort.supported_levels"
+                        ],
+                        "default_reasoning_level": ["effort.default_level"],
+                    },
+                },
+            }
+        )
+        assert provider is not None
+        entry = gw_catalog.CatalogSyncer._normalize_provider_model(
+            {
+                "id": "custom-model",
+                "contextWindow": 123456,
+                "maxOutputTokens": 4096,
+                "effort": {
+                    "supported_levels": ["low", "high", "max"],
+                    "default_level": "max",
+                },
+            },
+            provider.model_metadata_adapter,
+            provider.model_metadata_fields,
+        )
+        assert entry is not None
+        self.assertEqual(entry["context_window"], 123456)
+        self.assertEqual(entry["max_context_window"], 123456)
+        self.assertEqual(entry["max_output_tokens"], 4096)
+        self.assertEqual(
+            [item["effort"] for item in entry["supported_reasoning_levels"]],
+            ["low", "high", "max"],
+        )
+        self.assertEqual(entry["default_reasoning_level"], "max")
+
+    def test_reasoning_profile_registry_and_provider_config(self):
+        registry = {
+            "internal": {
+                "base": "deepseek",
+                "effort_map": {"low": "medium"},
+                "reasoning_content": False,
+                "default_effort": "low",
+            }
+        }
+        provider = gw_providers.parse_provider_dict(
+            {
+                "id": "custom",
+                "base_url": "http://custom.invalid/v1",
+                "reasoning_profile": "internal",
+            },
+            reasoning_profiles=registry,
+        )
+        assert provider is not None
+        profile = provider.reasoning_profile
+        self.assertEqual(profile.effort_map["low"], "medium")
+        self.assertEqual(profile.effort_map["medium"], "high")
+        self.assertFalse(profile.reasoning_content)
+        self.assertEqual(profile.default_effort, "low")
+
+        override = provider.reasoning_profile_for(
+            {"effort_map": {"max": "high"}, "preserve_unknown_effort": True}
+        )
+        self.assertEqual(override.effort_map["max"], "high")
+        self.assertTrue(override.preserve_unknown_effort)
+
+        deepseek = gw_providers.parse_provider_dict(
+            {
+                "id": "deepseek",
+                "base_url": "http://deepseek.invalid",
+            }
+        )
+        assert deepseek is not None
+        self.assertTrue(deepseek.reasoning_profile.reasoning_content)
+        self.assertEqual(
+            deepseek.reasoning_profile.effort_map["medium"], "high"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "listen": {
+                            "host": "127.0.0.1",
+                            "port": _free_port(),
+                        },
+                        "codex_catalog_path": str(Path(tmp) / "models.json"),
+                        "reasoning_profiles": registry,
+                        "providers": [
+                            {
+                                "id": "custom",
+                                "base_url": "http://custom.invalid/v1",
+                                "reasoning_profile": "internal",
+                            }
+                        ],
+                        "stats": {"enabled": False},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config = gw_config.Config(config_path)
+            self.assertEqual(
+                config.providers[0].reasoning_profile.effort_map["low"],
+                "medium",
+            )
+
+    def test_catalog_and_static_models_map_token_limit_aliases(self):
+        provider = gw_providers.ProviderSpec(
+            id="openrouter",
+            display_name="OpenRouter",
+            kind="http",
+            prefix="openrouter/",
+            static_models=[
+                {
+                    "id": "local",
+                    "contextLength": 65536,
+                    "max_output_tokens": 4096,
+                }
+            ],
+        )
+        static_entries = (
+            gw_providers.build_static_provider_catalog_entries(provider, [])
+        )
+        self.assertEqual(static_entries[0]["context_window"], 65536)
+        self.assertEqual(static_entries[0]["max_context_window"], 65536)
+        self.assertEqual(static_entries[0]["max_output_tokens"], 4096)
+
+        catalog_entries = (
+            gw_catalog.CatalogSyncer._normalize_catalog_models(
+                None,
+                provider,
+                [
+                    {
+                        "slug": "openai/gpt",
+                        "context_length": 200000,
+                        "max_completion_tokens": 8192,
+                    }
+                ],
+            )
+        )
+        self.assertEqual(
+            catalog_entries[0]["slug"], "openrouter/openai/gpt"
+        )
+        self.assertEqual(catalog_entries[0]["context_window"], 200000)
+        self.assertEqual(catalog_entries[0]["max_context_window"], 200000)
+        self.assertEqual(catalog_entries[0]["max_output_tokens"], 8192)
+
+    def test_provider_model_defaults_apply_per_provider_without_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "listen": {
+                            "host": "127.0.0.1",
+                            "port": _free_port(),
+                        },
+                        "codex_catalog_path": str(root / "models.json"),
+                        "model_cache_path": str(root / "cache.json"),
+                        "providers": [
+                            {
+                                "id": "custom",
+                                "prefix": "custom/",
+                                "base_url": "http://custom.invalid/v1",
+                                "models_url": (
+                                    "http://custom.invalid/v1/models"
+                                ),
+                                "model_defaults": {
+                                    "context_window": 1000000,
+                                    "max_output_tokens": 8192,
+                                    "reasoning_levels": [
+                                        "low",
+                                        "high",
+                                        "max",
+                                    ],
+                                    "default_reasoning_level": "high",
+                                },
+                            },
+                            {
+                                "id": "deepseek",
+                                "prefix": "deepseek/",
+                                "base_url": "http://deepseek.invalid",
+                                "models_url": "http://deepseek.invalid/models",
+                                "model_defaults": {
+                                    "context_window": 1000000
+                                },
+                            },
+                            {
+                                "id": "other",
+                                "prefix": "other/",
+                                "base_url": "http://other.invalid/v1",
+                                "models_url": (
+                                    "http://other.invalid/v1/models"
+                                ),
+                            },
+                        ],
+                        "stats": {"enabled": False},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            syncer = gw_catalog.CatalogSyncer(gw_config.Config(config_path))
+            payloads = {
+                "http://custom.invalid/v1/models": {
+                    "data": [
+                        {"id": "MiniMax-M4"},
+                        {"id": "DeepSeek-Flash"},
+                    ]
+                },
+                "http://deepseek.invalid/models": {
+                    "data": [
+                        {
+                            "id": "deepseek-flash",
+                            "context_window": 1048576,
+                            "max_output_tokens": 393216,
+                            "supported_reasoning_levels": [
+                                "low",
+                                "high",
+                                "max",
+                            ],
+                            "default_reasoning_level": "max",
+                        }
+                    ]
+                },
+                "http://other.invalid/v1/models": {
+                    "data": [{"id": "model-a"}]
+                },
+            }
+
+            def fake_fetch(url, provider, cache=None):
+                return payloads.get(url), "", "", False
+
+            with mock.patch.object(
+                syncer, "_fetch_json", side_effect=fake_fetch
+            ):
+                catalog = syncer.sync(force=True)
+
+            by_slug = {
+                item["slug"]: item for item in catalog["models"]
+            }
+            sub = by_slug["custom/MiniMax-M4"]
+            self.assertEqual(sub["context_window"], 1000000)
+            self.assertEqual(sub["max_context_window"], 1000000)
+            self.assertEqual(sub["max_output_tokens"], 8192)
+            self.assertEqual(
+                [
+                    item["effort"]
+                    for item in sub["supported_reasoning_levels"]
+                ],
+                ["low", "high", "max"],
+            )
+            self.assertEqual(sub["default_reasoning_level"], "high")
+
+            deepseek = by_slug["deepseek/deepseek-flash"]
+            self.assertEqual(deepseek["context_window"], 1048576)
+            self.assertEqual(deepseek["max_context_window"], 1048576)
+            self.assertEqual(deepseek["max_output_tokens"], 393216)
+            self.assertEqual(
+                [
+                    item["effort"]
+                    for item in deepseek["supported_reasoning_levels"]
+                ],
+                ["low", "high", "max"],
+            )
+            self.assertEqual(deepseek["default_reasoning_level"], "max")
+
+            other = by_slug["other/model-a"]
+            self.assertEqual(other["context_window"], 272000)
+            self.assertEqual(other["max_context_window"], 272000)
+            self.assertNotIn("max_output_tokens", other)
+            self.assertEqual(
+                [
+                    item["effort"]
+                    for item in other["supported_reasoning_levels"]
+                ],
+                ["low", "medium", "high", "xhigh"],
+            )
+
+    def test_provider_reasoning_defaults_keep_upstream_capabilities(self):
+        provider = gw_providers.parse_provider_dict(
+            {
+                "id": "custom",
+                "base_url": "http://custom.invalid/v1",
+                "model_defaults": {
+                    "reasoning_levels": ["low", "high", "max"],
+                    "default_reasoning_level": "high",
+                },
+            }
+        )
+        assert provider is not None
+        self.assertEqual(
+            [
+                item["effort"]
+                for item in provider.model_defaults[
+                    "supported_reasoning_levels"
+                ]
+            ],
+            ["low", "high", "max"],
+        )
+        self.assertEqual(
+            provider.model_defaults["default_reasoning_level"], "high"
+        )
+
+        entries = [
+            {
+                "slug": "custom/declared",
+                "supported_reasoning_levels": [
+                    {"effort": "low", "description": "low"},
+                    {"effort": "max", "description": "max"},
+                ],
+                "default_reasoning_level": "max",
+            },
+            {"slug": "custom/missing"},
+        ]
+        gw_providers.apply_provider_model_defaults(provider, entries)
+        self.assertEqual(
+            [
+                item["effort"]
+                for item in entries[0]["supported_reasoning_levels"]
+            ],
+            ["low", "max"],
+        )
+        self.assertEqual(entries[0]["default_reasoning_level"], "max")
+        self.assertEqual(
+            [
+                item["effort"]
+                for item in entries[1]["supported_reasoning_levels"]
+            ],
+            ["low", "high", "max"],
+        )
+        self.assertEqual(entries[1]["default_reasoning_level"], "high")
+
+        fallback = gw_providers.parse_provider_dict(
+            {
+                "id": "custom",
+                "base_url": "http://custom.invalid/v1",
+                "model_defaults": {
+                    "reasoning_levels": ["low", "max"],
+                },
+            }
+        )
+        assert fallback is not None
+        self.assertEqual(
+            fallback.model_defaults["default_reasoning_level"], "low"
+        )
+
     def test_provider_cache_uses_model_slug_as_display_name(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2762,12 +3336,12 @@ class UsageStatsUnitTests(unittest.TestCase):
                     {
                         "version": 1,
                         "providers": {
-                            "sub2api": {
+                            "custom": {
                                 "models": [
                                     {
-                                        "slug": "sub2api/DeepSeek-Flash",
+                                        "slug": "custom/DeepSeek-Flash",
                                         "display_name": (
-                                            "Sub2API MiniMax · DeepSeek-Flash"
+                                            "Custom MiniMax · DeepSeek-Flash"
                                         ),
                                         "visibility": "list",
                                     }
@@ -2793,9 +3367,9 @@ class UsageStatsUnitTests(unittest.TestCase):
                         "model_cache_path": str(cache_path),
                         "providers": [
                             {
-                                "id": "sub2api",
-                                "display_name": "Sub2API",
-                                "prefix": "sub2api/",
+                                "id": "custom",
+                                "display_name": "Custom",
+                                "prefix": "custom/",
                                 "base_url": "http://127.0.0.1:1/v1",
                                 "models_url": (
                                     "http://127.0.0.1:1/v1/models"
@@ -2816,7 +3390,7 @@ class UsageStatsUnitTests(unittest.TestCase):
                 catalog = syncer.sync(force=True)
             self.assertEqual(
                 catalog["models"][0]["display_name"],
-                "sub2api/DeepSeek-Flash",
+                "custom/DeepSeek-Flash",
             )
 
     def test_provider_cache_persists_and_survives_fetch_failure(self):
@@ -3010,6 +3584,111 @@ class UsageStatsUnitTests(unittest.TestCase):
             {"input": "hi"}, "deepseek-flash"
         )
         self.assertNotIn("reasoning_effort", chat)
+        generic_cases = {
+            "none": "none",
+            "minimal": "minimal",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max",
+            "ultra": "max",
+        }
+        for effort, expected in generic_cases.items():
+            chat = gw_protocols.responses_to_chat_completions(
+                {"input": "hi", "reasoning": {"effort": effort}},
+                "minimax-m4",
+                profile="generic",
+            )
+            self.assertEqual(chat.get("reasoning_effort"), expected)
+        chat = gw_protocols.responses_to_chat_completions(
+            {"input": "hi", "reasoning": {"effort": "unknown"}},
+            "minimax-m4",
+            profile="generic",
+        )
+        self.assertNotIn("reasoning_effort", chat)
+
+    def test_chat_translation_accepts_reasoning_effort_aliases(self):
+        cases = [
+            ({"reasoning": {"effort": "max"}}, "max"),
+            ({"reasoning_effort": "max"}, "max"),
+            ({"output_config": {"effort": "max"}}, "max"),
+            (
+                {
+                    "reasoning": {"effort": "low"},
+                    "reasoning_effort": "high",
+                    "output_config": {"effort": "max"},
+                },
+                "low",
+            ),
+            (
+                {
+                    "reasoning_effort": "high",
+                    "output_config": {"effort": "max"},
+                },
+                "high",
+            ),
+        ]
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                payload = {"input": "hi", **extra}
+                chat = gw_protocols.responses_to_chat_completions(
+                    payload, "minimax-m4", profile="generic"
+                )
+                self.assertEqual(chat.get("reasoning_effort"), expected)
+
+    def test_chat_translation_supports_custom_reasoning_profile(self):
+        profile = {
+            "base": "generic",
+            "effort_map": {"medium": "high"},
+            "preserve_unknown_effort": True,
+            "default_effort": "low",
+            "reasoning_content": True,
+        }
+        chat = gw_protocols.responses_to_chat_completions(
+            {"input": "hi", "reasoning": {"effort": "medium"}},
+            "custom-model",
+            profile=profile,
+        )
+        self.assertEqual(chat.get("reasoning_effort"), "high")
+
+        preserved = gw_protocols.responses_to_chat_completions(
+            {"input": "hi", "reasoning": {"effort": "turbo"}},
+            "custom-model",
+            profile=profile,
+        )
+        self.assertEqual(preserved.get("reasoning_effort"), "turbo")
+
+        defaulted = gw_protocols.responses_to_chat_completions(
+            {"input": "hi"},
+            "custom-model",
+            profile=profile,
+        )
+        self.assertEqual(defaulted.get("reasoning_effort"), "low")
+
+        with_reasoning = gw_protocols.responses_to_chat_completions(
+            {
+                "input": [
+                    {
+                        "type": "reasoning",
+                        "summary": [{"text": "thinking"}],
+                    },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok"}],
+                    },
+                ]
+            },
+            "custom-model",
+            profile=profile,
+        )
+        assistant = [
+            item
+            for item in with_reasoning["messages"]
+            if item["role"] == "assistant"
+        ]
+        self.assertEqual(assistant[0].get("reasoning_content"), "thinking")
 
     def test_chat_translation_restores_reasoning_content_for_tools(self):
         payload = {
@@ -3696,6 +4375,7 @@ class EndToEndGatewayTests(unittest.TestCase):
         _PrimaryUpstream.received_models.clear()
         _PrimaryUpstream.received_auth.clear()
         _PrimaryUpstream.received_paths.clear()
+        _PrimaryUpstream.received_bodies.clear()
         _DeepSeekUpstream.received_headers.clear()
         _DeepSeekUpstream.received_bodies.clear()
         _DeepSeekUpstream.received_paths.clear()
@@ -4202,6 +4882,56 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertEqual(summary["cache_write_tokens"], 5)
         self.assertEqual(summary["output_tokens"], 15)
         self.assertEqual(summary["total_tokens"], 100)
+
+    def test_messages_passthrough_preserves_output_config_effort(self):
+        status, _, _ = self.gateway.post(
+            "/v1/messages",
+            {
+                "model": "deepseek/deepseek-chat",
+                "max_tokens": 4096,
+                "output_config": {"effort": "max"},
+                "messages": [{"role": "user", "content": "你好"}],
+            },
+        )
+        self.assertEqual(status, 200)
+        sent = _DeepSeekUpstream.received_bodies[-1]
+        self.assertEqual(sent["model"], "deepseek-chat")
+        self.assertEqual(sent["output_config"], {"effort": "max"})
+
+    def test_responses_native_passthrough_preserves_reasoning_effort(self):
+        status, _, _ = self.gateway.post(
+            "/v1/responses",
+            {
+                "model": "primary/deepseek-v4.1-flash",
+                "input": "hi",
+                "reasoning": {"effort": "max"},
+            },
+        )
+        self.assertEqual(status, 200)
+        sent = _PrimaryUpstream.received_bodies[-1]
+        self.assertEqual(sent["model"], "deepseek-v4.1-flash")
+        self.assertEqual(sent["reasoning"], {"effort": "max"})
+        self.assertNotIn("output_config", sent)
+
+    def test_deepseek_chat_adapter_preserves_max_reasoning_effort(self):
+        for effort_payload in (
+            {"reasoning": {"effort": "max"}},
+            {"output_config": {"effort": "max"}},
+        ):
+            with self.subTest(payload=effort_payload):
+                status, _, _ = self.gateway.post(
+                    "/v1/responses",
+                    {
+                        "model": "deepseek/deepseek-chat",
+                        "input": "hi",
+                        **effort_payload,
+                    },
+                )
+                self.assertEqual(status, 200)
+                sent = _DeepSeekUpstream.received_bodies[-1]
+                self.assertEqual(sent["reasoning_effort"], "max")
+                self.assertNotIn("reasoning", sent)
+                self.assertNotIn("output_config", sent)
 
     def test_models_catalog_dashboard_and_chat_passthrough(self):
         status, _, body = self.gateway.get("/v1/models")

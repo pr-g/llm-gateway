@@ -6,6 +6,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .model_metadata import (
+    apply_model_metadata,
+    normalize_metadata_fields,
+    normalize_reasoning_levels,
+    positive_int,
+    resolve_adapter_name,
+)
+from .reasoning import (
+    ReasoningProfile,
+    build_reasoning_profile_registry,
+    resolve_reasoning_profile,
+)
 from .routing import matches_model_pattern, normalize_protocol
 
 
@@ -63,8 +75,28 @@ class ProviderSpec:
     adapters: dict[str, dict[str, Any]] = field(default_factory=dict)
     anthropic_auth_header: str = ""  # "" | "x-api-key" | "Authorization"
     static_models: list[dict[str, Any]] = field(default_factory=list)
+    model_defaults: dict[str, Any] = field(default_factory=dict)
+    model_metadata_adapter: str = "auto"
+    model_metadata_fields: dict[str, tuple[str, ...]] = field(
+        default_factory=dict
+    )
+    reasoning_profile: ReasoningProfile = field(
+        default_factory=lambda: resolve_reasoning_profile("generic")
+    )
+    reasoning_profiles: dict[str, ReasoningProfile] = field(
+        default_factory=dict
+    )
     extra_headers: dict[str, str] = field(default_factory=dict)
     enabled: bool = True
+
+    def reasoning_profile_for(
+        self, adapter_profile: object = None
+    ) -> ReasoningProfile:
+        if adapter_profile not in (None, ""):
+            return resolve_reasoning_profile(
+                adapter_profile, self.reasoning_profiles
+            )
+        return self.reasoning_profile
 
     def resolve_token(self) -> str:
         if self.bearer_token:
@@ -257,7 +289,98 @@ def _parse_static_models(raw_models: object) -> list[dict[str, Any]]:
     return result
 
 
-def parse_provider_dict(item: dict[str, Any]) -> ProviderSpec | None:
+MODEL_DEFAULT_FIELDS: tuple[str, ...] = (
+    "context_window",
+    "max_context_window",
+    "max_output_tokens",
+)
+
+def _parse_model_defaults(raw_defaults: object) -> dict[str, Any]:
+    defaults: dict[str, Any] = {}
+    if not isinstance(raw_defaults, dict):
+        return defaults
+    for key in MODEL_DEFAULT_FIELDS:
+        normalized = positive_int(raw_defaults.get(key))
+        if normalized is not None:
+            defaults[key] = normalized
+    raw_levels = raw_defaults.get("reasoning_levels")
+    if raw_levels is None:
+        raw_levels = raw_defaults.get("supported_reasoning_levels")
+    levels = normalize_reasoning_levels(raw_levels)
+    requested_default = str(
+        raw_defaults.get("default_reasoning_level") or ""
+    ).strip().lower()
+    if levels:
+        defaults["supported_reasoning_levels"] = levels
+        efforts = [item["effort"] for item in levels]
+        if requested_default in efforts:
+            defaults["default_reasoning_level"] = requested_default
+        elif "high" in efforts:
+            defaults["default_reasoning_level"] = "high"
+        else:
+            defaults["default_reasoning_level"] = efforts[0]
+    elif requested_default:
+        defaults["default_reasoning_level"] = requested_default
+    return defaults
+
+
+def apply_provider_model_defaults(
+    provider: ProviderSpec, entries: list[dict[str, Any]]
+) -> None:
+    defaults = provider.model_defaults
+    if not defaults:
+        return
+    for entry in entries:
+        has_context = "context_window" in entry
+        has_max_context = "max_context_window" in entry
+        if not has_context and not has_max_context:
+            context = defaults.get("context_window")
+            if context is not None:
+                entry["context_window"] = context
+                entry["max_context_window"] = defaults.get(
+                    "max_context_window", context
+                )
+            elif "max_context_window" in defaults:
+                entry["max_context_window"] = defaults["max_context_window"]
+        elif has_context and not has_max_context:
+            entry["max_context_window"] = entry["context_window"]
+        elif has_max_context and not has_context:
+            entry["context_window"] = entry["max_context_window"]
+        if (
+            "max_output_tokens" not in entry
+            and "max_output_tokens" in defaults
+        ):
+            entry["max_output_tokens"] = defaults["max_output_tokens"]
+        levels = entry.get("supported_reasoning_levels")
+        if (
+            not isinstance(levels, list) or not levels
+        ) and "supported_reasoning_levels" in defaults:
+            entry["supported_reasoning_levels"] = copy.deepcopy(
+                defaults["supported_reasoning_levels"]
+            )
+        if (
+            not entry.get("default_reasoning_level")
+            and "default_reasoning_level" in defaults
+        ):
+            default_level = defaults["default_reasoning_level"]
+            compatible = True
+            existing_levels = entry.get("supported_reasoning_levels")
+            if isinstance(existing_levels, list) and existing_levels:
+                efforts = {
+                    str(item.get("effort") or "").strip().lower()
+                    for item in existing_levels
+                    if isinstance(item, dict)
+                }
+                if efforts and default_level not in efforts:
+                    compatible = False
+            if compatible:
+                entry["default_reasoning_level"] = default_level
+
+
+def parse_provider_dict(
+    item: dict[str, Any],
+    reasoning_profiles: dict[str, Any] | None = None,
+) -> ProviderSpec | None:
     if not isinstance(item, dict):
         return None
     if item.get("enabled") is False:
@@ -267,6 +390,16 @@ def parse_provider_dict(item: dict[str, Any]) -> ProviderSpec | None:
     provider_id = str(item.get("id") or item.get("name") or "").strip()
     if not provider_id:
         provider_id = "upstream"
+
+    profile_registry = build_reasoning_profile_registry(reasoning_profiles)
+    raw_reasoning_profile = item.get("reasoning_profile")
+    if raw_reasoning_profile in (None, ""):
+        raw_reasoning_profile = (
+            provider_id if provider_id in profile_registry else "generic"
+        )
+    provider_reasoning_profile = resolve_reasoning_profile(
+        raw_reasoning_profile, profile_registry
+    )
 
     base_url = str(item.get("base_url") or "").strip().rstrip("/")
     endpoints_raw = item.get("endpoints")
@@ -368,9 +501,35 @@ def parse_provider_dict(item: dict[str, Any]) -> ProviderSpec | None:
         adapters["responses_via_chat_v1"] = {
             "enabled": True,
             "models": [],
-            "profile": "deepseek" if provider_id == "deepseek" else "generic",
+            "profile": raw_reasoning_profile,
             "legacy": True,
         }
+
+    raw_metadata = item.get("model_metadata")
+    raw_metadata_fields = item.get("model_metadata_fields")
+    raw_metadata_adapter = item.get("model_metadata_adapter")
+    if isinstance(raw_metadata, dict):
+        if raw_metadata_adapter in (None, ""):
+            raw_metadata_adapter = (
+                raw_metadata.get("adapter")
+                or raw_metadata.get("name")
+            )
+        if raw_metadata_fields is None:
+            raw_metadata_fields = (
+                raw_metadata.get("fields")
+                or raw_metadata.get("field_map")
+            )
+    if isinstance(raw_metadata_adapter, dict):
+        if raw_metadata_fields is None:
+            raw_metadata_fields = (
+                raw_metadata_adapter.get("fields")
+                or raw_metadata_adapter.get("field_map")
+            )
+        raw_metadata_adapter = (
+            raw_metadata_adapter.get("adapter")
+            or raw_metadata_adapter.get("name")
+        )
+    metadata_fields = normalize_metadata_fields(raw_metadata_fields)
 
     prefix = str(item.get("prefix") or "").strip()
     prefixes = [
@@ -450,6 +609,13 @@ def parse_provider_dict(item: dict[str, Any]) -> ProviderSpec | None:
             item.get("anthropic_auth_header") or ""
         ).strip(),
         static_models=_parse_static_models(item.get("models")),
+        model_defaults=_parse_model_defaults(item.get("model_defaults")),
+        model_metadata_adapter=resolve_adapter_name(
+            raw_metadata_adapter, provider_id
+        ),
+        model_metadata_fields=metadata_fields,
+        reasoning_profile=provider_reasoning_profile,
+        reasoning_profiles=profile_registry,
         extra_headers=extra_headers,
         enabled=True,
     )
@@ -500,8 +666,19 @@ def build_static_provider_catalog_entries(
     def build_entry(
         model_id: str, static_item: dict[str, Any] | None
     ) -> dict[str, Any]:
-        discovered = discovered_by_id.get(model_id, {})
+        raw_discovered = discovered_by_id.get(model_id, {})
+        discovered = copy.deepcopy(raw_discovered)
+        apply_model_metadata(
+            discovered,
+            provider.model_metadata_adapter,
+            provider.model_metadata_fields,
+        )
         entry = copy.deepcopy(static_item or {})
+        apply_model_metadata(
+            entry,
+            provider.model_metadata_adapter,
+            provider.model_metadata_fields,
+        )
         for key, value in discovered.items():
             if key in (
                 "id",
@@ -517,26 +694,21 @@ def build_static_provider_catalog_entries(
             entry[key] = copy.deepcopy(value)
         for key in ("id", "slug", "visibility", "priority"):
             entry.pop(key, None)
-        if (
-            "context_window" in entry
-            and "max_context_window" not in entry
-        ):
-            entry["max_context_window"] = entry["context_window"]
         slug = f"{prefix}{model_id}" if prefix else model_id
         raw_display = str(
-            discovered.get("display_name")
+            raw_discovered.get("display_name")
             or (static_item or {}).get("display_name")
             or model_id
         ).strip()
         entry["slug"] = slug
         entry["display_name"] = slug
         entry["description"] = str(
-            discovered.get("description")
+            raw_discovered.get("description")
             or (static_item or {}).get("description")
             or f"{raw_display} model via {provider.display_name}."
         )
         entry["visibility"] = str(
-            discovered.get("visibility")
+            raw_discovered.get("visibility")
             or (static_item or {}).get("visibility")
             or "list"
         )

@@ -213,6 +213,10 @@ Provider fields:
 | `catalog_url` | no | Rich model catalog endpoint (Codex `model_catalog.json` format) |
 | `endpoints` | no | Per-route URL overrides for actual calls (`responses` / `messages` / `chat_completions`); only needed when the derived URL does not match |
 | `models` | no | Static model list used only when all discovery sources fail |
+| `model_defaults` | no | Per-provider fallback metadata (`context_window`, `max_context_window`, `max_output_tokens`, `reasoning_levels` / `supported_reasoning_levels`, `default_reasoning_level`) for models that do not report the field |
+| `model_metadata_adapter` | no | Model metadata adapter: `auto` (default), `canonical`, `anthropic`, `gemini`, `openrouter`, `mistral`, `together`, `cohere`, `fireworks`, `xai` |
+| `model_metadata_fields` | no | Custom discovery field paths per metadata target (`context_window`, `max_context_window`, `max_output_tokens`, `supported_reasoning_levels`, `default_reasoning_level`); dotted paths such as `effort.supported_levels` are supported |
+| `reasoning_profile` | no | Reasoning compatibility profile: built-in `generic` / `deepseek`, a name defined in top-level `reasoning_profiles`, or an inline object |
 | `model_prefixes` / `model_prefix_aliases` | no | Additional exposed or rewritten model prefixes |
 
 Model discovery is resolved in this order and stops at the first source that returns models:
@@ -225,6 +229,74 @@ Model discovery is resolved in this order and stops at the first source that ret
 Static `models` is used only when every discovery source fails or returns no models. Top-level
 options include `model_aliases`, `excluded_models`, `model_cache_path`,
 `catalog_refresh_interval_sec` (default 300 seconds), and `hide_legacy_model_names`.
+
+Model metadata is resolved in this order: discovered upstream fields -> static `models` ->
+provider `model_defaults` -> gateway defaults. `model_defaults` only fills fields that are
+absent from the model's discovered or static metadata, so an upstream-reported value always
+wins and other providers are unaffected:
+
+```json
+{
+  "id": "custom-provider",
+  "model_defaults": {
+    "context_window": 1000000,
+    "reasoning_levels": ["low", "high", "max"],
+    "default_reasoning_level": "high"
+  }
+}
+```
+
+Vendor-specific token-limit fields are normalized by per-provider metadata adapters into
+`context_window` / `max_context_window` and `max_output_tokens`. Each adapter only reads its
+own vendor's fields (for example `max_input_tokens` / `max_tokens` for Anthropic,
+`inputTokenLimit` / `outputTokenLimit` for Gemini, `max_context_length` for Mistral, and
+`context_length` / `top_provider.*` for OpenRouter). `auto` first matches the provider `id`
+against adapter names and otherwise tries the built-in adapters in order; set
+`model_metadata_adapter` explicitly to pin one. Canonical fields always take precedence.
+For a custom or internal upstream whose fields match no built-in adapter, declare its paths
+with `model_metadata_fields` (or `model_metadata: {"adapter": ..., "fields": {...}}`):
+
+```json
+{
+  "id": "custom-provider",
+  "model_metadata_fields": {
+    "context_window": ["contextWindow", "context_length"],
+    "max_output_tokens": ["maxOutputTokens"],
+    "supported_reasoning_levels": ["effort.supported_levels"],
+    "default_reasoning_level": ["effort.default_level"]
+  }
+}
+```
+
+Reasoning effort is accepted from `reasoning.effort` (Responses), `reasoning_effort`
+(Chat Completions), and `output_config.effort` (Anthropic Messages). Native protocol
+passthrough leaves the original fields intact, so `output_config: {"effort": "max"}` is
+forwarded as-is to Anthropic-compatible upstreams. `responses_via_chat_v1` translates the
+detected effort to chat `reasoning_effort`, preserves `max`, and applies provider-specific
+profiles independently (`profile: "deepseek"` keeps its own effort mapping). Profiles are
+configurable: built-in `generic` and `deepseek` presets can be referenced by name, reusable
+profiles can be defined under top-level `reasoning_profiles`, and an inline object can be
+set on the provider (`reasoning_profile`) or adapter (`profile`). Profile fields are `base`,
+`effort_map`, `preserve_unknown_effort`, `reasoning_content`, and `default_effort`; unknown
+effort values are dropped unless `preserve_unknown_effort` is true:
+
+```json
+{
+  "reasoning_profiles": {
+    "internal": {
+      "base": "generic",
+      "effort_map": {"low": "low", "high": "high", "max": "high"},
+      "preserve_unknown_effort": true
+    }
+  },
+  "providers": [
+    {
+      "id": "custom-provider",
+      "reasoning_profile": "internal"
+    }
+  ]
+}
+```
 
 Model discovery is cached per provider at `model_cache_path`. Refresh supports `ETag` and
 `Last-Modified`; failed refreshes keep the last successful snapshot. Run

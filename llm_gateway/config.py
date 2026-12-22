@@ -105,18 +105,25 @@ class Config:
             self.ui_language = "en"
 
         self.providers: list[ProviderSpec] = []
+        raw_reasoning_profiles = raw.get("reasoning_profiles")
         raw_providers = raw.get("providers")
         if isinstance(raw_providers, list):
             for item in raw_providers:
                 if isinstance(item, dict):
-                    spec = parse_provider_dict(item)
+                    spec = parse_provider_dict(
+                        item,
+                        reasoning_profiles=raw_reasoning_profiles,
+                    )
                     if spec is not None:
                         self.providers.append(spec)
 
         existing_ids = {p.id for p in self.providers}
         for item in raw.get("extra_upstreams") or []:
             if isinstance(item, dict):
-                spec = parse_provider_dict(item)
+                spec = parse_provider_dict(
+                    item,
+                    reasoning_profiles=raw_reasoning_profiles,
+                )
                 if spec is not None and spec.id not in existing_ids:
                     self.providers.append(spec)
                     existing_ids.add(spec.id)

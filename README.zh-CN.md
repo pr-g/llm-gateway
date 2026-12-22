@@ -203,6 +203,10 @@ python3 gateway.py --config ~/.config/llm-gateway/config.json --check
 | `catalog_url` | 否 | 富模型目录地址（Codex `model_catalog.json` 格式） |
 | `endpoints` | 否 | 实际调用路由的 URL 覆盖（`responses` / `messages` / `chat_completions`）；仅默认推导路径不匹配时配置 |
 | `models` | 否 | 静态模型列表，仅在模型发现全部失败时兜底 |
+| `model_defaults` | 否 | 该 Provider 模型缺失元数据时的默认值（`context_window` / `max_context_window` / `max_output_tokens` / `reasoning_levels`（或 `supported_reasoning_levels`） / `default_reasoning_level`） |
+| `model_metadata_adapter` | 否 | 模型元数据适配器：`auto`（默认）、`canonical`、`anthropic`、`gemini`、`openrouter`、`mistral`、`together`、`cohere`、`fireworks`、`xai` |
+| `model_metadata_fields` | 否 | 自定义发现字段映射，按目标字段配置路径（`context_window` / `max_context_window` / `max_output_tokens` / `supported_reasoning_levels` / `default_reasoning_level`），支持 `effort.supported_levels` 这类点号路径 |
+| `reasoning_profile` | 否 | 推理兼容 profile：内置 `generic` / `deepseek`、顶层 `reasoning_profiles` 中定义的名字，或内联对象 |
 | `model_prefixes` / `model_prefix_aliases` | 否 | 额外暴露或重写的模型前缀 |
 
 模型发现按以下顺序解析，命中有效结果后停止：
@@ -216,6 +220,70 @@ python3 gateway.py --config ~/.config/llm-gateway/config.json --check
 以上来源都失败或为空时，才使用静态 `models` 兜底。顶层可选项包括
 `model_aliases`、`excluded_models`、`model_cache_path`、
 `catalog_refresh_interval_sec`（默认 300 秒）和 `hide_legacy_model_names`。
+
+模型元数据按以下优先级解析：上游发现字段 -> 静态 `models` -> Provider 的
+`model_defaults` -> 网关默认值。`model_defaults` 只补全模型发现结果或静态 `models` 中
+缺失的字段，上游明确返回的值始终优先，且只作用于当前 Provider，不影响其他 Provider：
+
+```json
+{
+  "id": "custom-provider",
+  "model_defaults": {
+    "context_window": 1000000,
+    "reasoning_levels": ["low", "high", "max"],
+    "default_reasoning_level": "high"
+  }
+}
+```
+
+各家不同的 Token 上限字段由按 Provider 隔离的元数据适配器归一化为
+`context_window` / `max_context_window` 与 `max_output_tokens`。每个适配器只读取对应厂商
+自己的字段（例如 Anthropic 的 `max_input_tokens` / `max_tokens`、Gemini 的
+`inputTokenLimit` / `outputTokenLimit`、Mistral 的 `max_context_length`，以及 OpenRouter 的
+`context_length` / `top_provider.*`）。默认 `auto` 会先用 provider `id` 匹配适配器名，未匹配
+时再按内置顺序尝试；也可以显式设置 `model_metadata_adapter` 固定使用某一个。标准字段
+始终优先。自定义或内部上游如果字段名与内置适配器都不匹配，可用 `model_metadata_fields`
+（或 `model_metadata: {"adapter": ..., "fields": {...}}`）声明字段路径：
+
+```json
+{
+  "id": "custom-provider",
+  "model_metadata_fields": {
+    "context_window": ["contextWindow", "context_length"],
+    "max_output_tokens": ["maxOutputTokens"],
+    "supported_reasoning_levels": ["effort.supported_levels"],
+    "default_reasoning_level": ["effort.default_level"]
+  }
+}
+```
+
+推理深度兼容三种请求写法：Responses 的 `reasoning.effort`、Chat Completions 的
+`reasoning_effort`，以及 Anthropic Messages 的 `output_config.effort`。同协议透传会保留
+原始字段，因此 `output_config: {"effort": "max"}` 会原样发给 Anthropic 兼容上游；
+`responses_via_chat_v1` 会把识别到的档位转换为 Chat 的 `reasoning_effort`，保留 `max`，
+并按 Provider 的 `profile` 独立映射（`profile: "deepseek"` 仍使用自己的档位映射）。
+Profile 本身可配置：内置 `generic` 与 `deepseek` 预设可直接按名称引用，也可在顶层
+`reasoning_profiles` 定义可复用 Profile，或在 Provider 的 `reasoning_profile` / 适配器
+`profile` 中写内联对象。可用字段：`base`、`effort_map`、`preserve_unknown_effort`、
+`reasoning_content`、`default_effort`；未开启 `preserve_unknown_effort` 时未知档位会被丢弃：
+
+```json
+{
+  "reasoning_profiles": {
+    "internal": {
+      "base": "generic",
+      "effort_map": {"low": "low", "high": "high", "max": "high"},
+      "preserve_unknown_effort": true
+    }
+  },
+  "providers": [
+    {
+      "id": "custom-provider",
+      "reasoning_profile": "internal"
+    }
+  ]
+}
+```
 
 模型发现结果按 Provider 缓存在 `model_cache_path`，刷新支持 `ETag` 与 `Last-Modified`，
 刷新失败时保留上次成功快照。运行 `llm-gateway-service sync-models` 可立即刷新；Codex

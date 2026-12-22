@@ -157,7 +157,13 @@ def build_admin_overview(
             {
                 "name": name,
                 "models": list(adapter_config.get("models") or []),
-                "profile": str(adapter_config.get("profile") or ""),
+                "profile": (
+                    adapter_config.get("profile")
+                    if isinstance(
+                        adapter_config.get("profile"), (str, dict)
+                    )
+                    else str(adapter_config.get("profile") or "")
+                ),
                 "legacy": bool(adapter_config.get("legacy")),
                 "enabled": adapter_config.get("enabled", True) is not False,
             }

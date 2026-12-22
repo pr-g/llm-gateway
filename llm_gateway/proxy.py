@@ -183,7 +183,9 @@ class ProxyMixin:
         extra_response_headers: dict[str, str] | None = None,
         adapter_config: dict[str, Any] | None = None,
     ) -> tuple[int, str, UsageMetrics]:
-        profile = str((adapter_config or {}).get("profile") or "generic")
+        profile = provider.reasoning_profile_for(
+            (adapter_config or {}).get("profile")
+        )
         tool_bindings = build_chat_tool_bindings(payload)
         try:
             chat_payload = responses_to_chat_completions(
