@@ -180,26 +180,42 @@ python3 gateway.py --config ~/.config/llm-gateway/config.json --check
       "adapters": {
         "responses_via_chat_v1": {"profile": "deepseek"}
       },
-      "endpoints": {
-        "chat_completions": "https://api.deepseek.com/chat/completions",
-        "models": "https://api.deepseek.com/models"
-      }
+      "models_url": "https://api.deepseek.com/models"
     }
   ]
 }
 ```
 
-关键字段：
+字段说明：
 
-- `base_url` / `endpoints`：上游基础地址与可选的分路由 URL 覆盖。
-- `protocols` / `model_protocols`：原生协议声明与单模型覆盖。
-- `adapters`：显式兼容转换，例如 `responses_via_chat_v1`。
-- `api_key_env`：从环境变量或 `~/.config/llm-gateway/env` 读取密钥。
-- `catalog_url` / `models_url`：动态模型发现；优先 `catalog_url`，其次 `models_url` 或
-  `/v1/models`。所有发现失败时才使用静态 `models`。
-- `enabled`：设为 `false` 可临时禁用 Provider。
-- 顶层可选项：`model_aliases`、`excluded_models`、`model_cache_path`、
-  `catalog_refresh_interval_sec`（默认 300 秒）、`hide_legacy_model_names`。
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `id` | 是 | Provider 唯一标识，同时是模型路由命名空间 |
+| `display_name` | 否 | 管理页和看板显示名 |
+| `type` | 否 | 上游类型，目前仅支持 `http`（默认） |
+| `prefix` / `strip_prefix` | 否 | 对外模型前缀；转发上游前是否去掉前缀 |
+| `enabled` | 否 | 设为 `false` 可临时禁用，默认 `true` |
+| `base_url` | 与 `endpoints` 二选一 | 上游 API 根地址，可包含 `/v1`；具体路由路径由网关追加或由 `endpoints` 覆盖 |
+| `protocols` / `model_protocols` | 否 | 原生协议声明与单模型协议覆盖 |
+| `adapters` | 否 | 显式兼容转换，例如 `responses_via_chat_v1` |
+| `api_key_env` | 否 | 从环境变量或 `~/.config/llm-gateway/env` 读取密钥 |
+| `models_url` | 否 | 兼容 OpenAI `GET /models` 的模型列表地址 |
+| `catalog_url` | 否 | 富模型目录地址（Codex `model_catalog.json` 格式） |
+| `endpoints` | 否 | 实际调用路由的 URL 覆盖（`responses` / `messages` / `chat_completions`）；仅默认推导路径不匹配时配置 |
+| `models` | 否 | 静态模型列表，仅在模型发现全部失败时兜底 |
+| `model_prefixes` / `model_prefix_aliases` | 否 | 额外暴露或重写的模型前缀 |
+
+模型发现按以下顺序解析，命中有效结果后停止：
+
+1. `catalog_url`：富模型目录，提供上下文窗口、模态、最大输出和推理档位等元数据。
+2. `models_url`：OpenAI 风格的模型列表。
+3. `endpoints.models`（兼容字段，已废弃）：等价的旧写法；加载配置时会输出 warning，
+   新配置请使用 `models_url`。
+4. 由 `base_url` 推导的 `/v1/models`。
+
+以上来源都失败或为空时，才使用静态 `models` 兜底。顶层可选项包括
+`model_aliases`、`excluded_models`、`model_cache_path`、
+`catalog_refresh_interval_sec`（默认 300 秒）和 `hide_legacy_model_names`。
 
 模型发现结果按 Provider 缓存在 `model_cache_path`，刷新支持 `ETag` 与 `Last-Modified`，
 刷新失败时保留上次成功快照。运行 `llm-gateway-service sync-models` 可立即刷新；Codex

@@ -190,26 +190,41 @@ Add upstreams under `providers` in `~/.config/llm-gateway/config.json`. See
       "adapters": {
         "responses_via_chat_v1": {"profile": "deepseek"}
       },
-      "endpoints": {
-        "chat_completions": "https://api.deepseek.com/chat/completions",
-        "models": "https://api.deepseek.com/models"
-      }
+      "models_url": "https://api.deepseek.com/models"
     }
   ]
 }
 ```
 
-Key fields:
+Provider fields:
 
-- `base_url` / `endpoints`: upstream base URL and optional per-route URL overrides.
-- `protocols` / `model_protocols`: native protocol support and per-model overrides.
-- `adapters`: explicit compatibility conversions such as `responses_via_chat_v1`.
-- `api_key_env`: reads an environment variable or an entry from `~/.config/llm-gateway/env`.
-- `catalog_url` / `models_url`: dynamic model discovery; `catalog_url` is preferred, then
-  `models_url` or `/v1/models`. `models` is used only if all discovery fails.
-- `enabled`: set to `false` to temporarily disable a provider.
-- Top-level `model_aliases`, `excluded_models`, `model_cache_path`,
-  `catalog_refresh_interval_sec` (default 300 seconds), and `hide_legacy_model_names`.
+| Field | Required | Description |
+| --- | --- | --- |
+| `id` | yes | Unique provider ID and model route namespace |
+| `display_name` | no | Name shown in admin pages and dashboard |
+| `type` | no | Upstream type; currently only `http` (default) |
+| `prefix` / `strip_prefix` | no | Public model prefix; whether to strip it before forwarding upstream |
+| `enabled` | no | Set to `false` to temporarily disable; defaults to `true` |
+| `base_url` | required unless `endpoints` is set | Upstream API root, optionally including `/v1`; concrete route paths are derived or overridden via `endpoints` |
+| `protocols` / `model_protocols` | no | Native protocol support and per-model protocol overrides |
+| `adapters` | no | Explicit compatibility conversions such as `responses_via_chat_v1` |
+| `api_key_env` | no | Reads the API key from an environment variable or an entry in `~/.config/llm-gateway/env` |
+| `models_url` | no | OpenAI-compatible `GET /models` endpoint |
+| `catalog_url` | no | Rich model catalog endpoint (Codex `model_catalog.json` format) |
+| `endpoints` | no | Per-route URL overrides for actual calls (`responses` / `messages` / `chat_completions`); only needed when the derived URL does not match |
+| `models` | no | Static model list used only when all discovery sources fail |
+| `model_prefixes` / `model_prefix_aliases` | no | Additional exposed or rewritten model prefixes |
+
+Model discovery is resolved in this order and stops at the first source that returns models:
+
+1. `catalog_url`: rich catalog with context window, modalities, max output, reasoning levels, and other metadata.
+2. `models_url`: OpenAI-style model list.
+3. `endpoints.models` (legacy, deprecated): equivalent old form. Loading the config emits a warning; use `models_url` in new configs.
+4. `/v1/models` derived from `base_url`.
+
+Static `models` is used only when every discovery source fails or returns no models. Top-level
+options include `model_aliases`, `excluded_models`, `model_cache_path`,
+`catalog_refresh_interval_sec` (default 300 seconds), and `hide_legacy_model_names`.
 
 Model discovery is cached per provider at `model_cache_path`. Refresh supports `ETag` and
 `Last-Modified`; failed refreshes keep the last successful snapshot. Run

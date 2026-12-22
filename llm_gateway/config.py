@@ -25,6 +25,31 @@ from .runtime import expand_path
 from .stats.quota import parse_quota_rules
 
 
+def _warn_legacy_model_endpoint(provider: ProviderSpec) -> None:
+    legacy_models_url = provider.endpoints.get("models")
+    if not legacy_models_url:
+        return
+    if provider.models_url and provider.models_url != legacy_models_url:
+        LOG.warning(
+            "provider %s sets both models_url and legacy endpoints.models "
+            "with different URLs; models_url takes precedence (%s)",
+            provider.id,
+            provider.models_url,
+        )
+    elif provider.models_url:
+        LOG.warning(
+            "provider %s duplicates models_url as legacy endpoints.models; "
+            "remove endpoints.models",
+            provider.id,
+        )
+    else:
+        LOG.warning(
+            "provider %s uses legacy endpoints.models; configure models_url "
+            "instead",
+            provider.id,
+        )
+
+
 class Config:
     def __init__(self, path: Path):
         self.path = Path(path).expanduser()
@@ -95,6 +120,9 @@ class Config:
                 if spec is not None and spec.id not in existing_ids:
                     self.providers.append(spec)
                     existing_ids.add(spec.id)
+
+        for provider in self.providers:
+            _warn_legacy_model_endpoint(provider)
 
         stats_cfg = raw.get("stats") if isinstance(raw.get("stats"), dict) else {}
         self.stats_enabled = bool(stats_cfg.get("enabled", True))

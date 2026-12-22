@@ -511,6 +511,43 @@ class ConfigAndCatalogTests(unittest.TestCase):
                     gw_config.Config(path).ui_language, expected
                 )
 
+    def test_legacy_models_endpoint_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+            base["stats"]["enabled"] = False
+            base["stats"]["db_path"] = str(Path(tmp) / "usage.db")
+            base["providers"] = [
+                {
+                    "id": "legacy",
+                    "base_url": "https://example.test",
+                    "endpoints": {
+                        "models": "https://example.test/models",
+                    },
+                }
+            ]
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(base), encoding="utf-8")
+
+            with self.assertLogs("llm-gateway", level="WARNING") as logs:
+                gw_config.Config(path)
+            self.assertIn("legacy endpoints.models", "\n".join(logs.output))
+
+            base["providers"][0]["models_url"] = (
+                "https://example.test/v2/models"
+            )
+            path.write_text(json.dumps(base), encoding="utf-8")
+            with self.assertLogs("llm-gateway", level="WARNING") as logs:
+                gw_config.Config(path)
+            self.assertIn("takes precedence", "\n".join(logs.output))
+
+            base["providers"][0]["models_url"] = (
+                "https://example.test/models"
+            )
+            path.write_text(json.dumps(base), encoding="utf-8")
+            with self.assertLogs("llm-gateway", level="WARNING") as logs:
+                gw_config.Config(path)
+            self.assertIn("duplicates models_url", "\n".join(logs.output))
+
     def test_self_service_access_token_store(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = json.loads(EXAMPLE.read_text(encoding="utf-8"))

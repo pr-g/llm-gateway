@@ -56,10 +56,7 @@
           "profile": "deepseek"
         }
       },
-      "endpoints": {
-        "chat_completions": "https://api.deepseek.com/chat/completions",
-        "models": "https://api.deepseek.com/models"
-      }
+      "models_url": "https://api.deepseek.com/models"
     }
   ],
   "stats": {

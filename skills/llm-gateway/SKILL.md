@@ -72,8 +72,9 @@ DeepSeek 专用字段通过 `profile: "deepseek"` 启用。旧 `responses_mode` 
   仅用于无 `/` 的旧裸模型名兜底。
 - `hide_legacy_model_names: true` 时旧别名（如 `legacy/...`）保留兼容但隐藏。
 - 模型集合与上下文/模态/最大输出/推理档位由 `llm-gateway` 从上游真实获取并缓存
-  （`catalog_url` 优先，失败回退 `/v1/models`）；按 TTL 与 `ETag`/`Last-Modified` 刷新，
-  上游不可用时保留上次可用快照（`~/.local/state/llm-gateway/models-cache.json`）。不要在
+  （`catalog_url` 优先，其次 `models_url`，最后按 `base_url` 推导 `/v1/models`；旧
+  `endpoints.models` 兼容但会告警）；按 TTL 与 `ETag`/`Last-Modified` 刷新，上游不可用时
+  保留上次可用快照（`~/.local/state/llm-gateway/models-cache.json`）。不要在
   `llm-gateway` 配置里重复手写模型元数据；`excluded_models` 是唯一用户级模型排除入口。
 - 需要让客户端看到新模型时运行 `llm-gateway-service sync-models`，它会立即刷新运行中的
   网关目录（未运行时回退本地同步，默认 TTL 为 `catalog_refresh_interval_sec=300`），再
@@ -128,8 +129,7 @@ Claude Code 的 provider 由 `ANTHROPIC_BASE_URL` 决定；改完重开 `claude`
   "prefix": "local/",
   "strip_prefix": true,
   "base_url": "http://127.0.0.1:9000/v1",
-  "catalog_url": "http://127.0.0.1:9000/v1/model_catalog.json",
-  "models_url": "http://127.0.0.1:9000/v1/models"
+  "catalog_url": "http://127.0.0.1:9000/v1/model_catalog.json"
 }
 ```
 
