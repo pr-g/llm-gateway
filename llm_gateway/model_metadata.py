@@ -108,6 +108,7 @@ def apply_reasoning_metadata(
     field_map: MetadataFieldMap | None = None,
 ) -> None:
     raw_levels = entry.get("supported_reasoning_levels")
+    has_levels = "supported_reasoning_levels" in entry
     if raw_levels in (None, "", [], {}):
         raw_levels = _first_configured(
             entry, field_map, "supported_reasoning_levels"
@@ -119,6 +120,8 @@ def apply_reasoning_metadata(
     levels = normalize_reasoning_levels(raw_levels)
     if levels:
         entry["supported_reasoning_levels"] = levels
+    elif has_levels:
+        entry["supported_reasoning_levels"] = []
     default_level = entry.get("default_reasoning_level")
     if default_level in (None, ""):
         default_level = _first_configured(
@@ -130,6 +133,8 @@ def apply_reasoning_metadata(
             default_level = effort.get("default_level")
     if isinstance(default_level, str) and default_level.strip():
         entry["default_reasoning_level"] = default_level.strip().lower()
+    else:
+        entry.pop("default_reasoning_level", None)
     entry.pop("effort", None)
 
 

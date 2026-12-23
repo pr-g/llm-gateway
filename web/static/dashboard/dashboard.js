@@ -322,6 +322,31 @@ function outcomeBadge(outcome) {
   const label = I18N[currentLang][key] ? t(key) : outcome;
   return `<span class="badge ${cls}">${esc(label)}</span>`;
 }
+const TOKEN_SEVERITY_LEVELS = [
+  { threshold: 600000, className: "token-critical" },
+  { threshold: 400000, className: "token-high" },
+  { threshold: 200000, className: "token-elevated" },
+];
+function tokenSeverity(event) {
+  const total = Number(
+    event.total_tokens
+      || (Number(event.input_tokens || 0) + Number(event.output_tokens || 0))
+      || 0
+  );
+  if (!total) return null;
+  const level = TOKEN_SEVERITY_LEVELS.find((item) => total >= item.threshold);
+  return level ? { ...level, total } : null;
+}
+function tokenValueHtml(event, value) {
+  const text = esc(fmtNum(value));
+  const level = tokenSeverity(event);
+  if (!level) return text;
+  const title = t("tokens.severityTitle", {
+    total: fmtNum(level.total),
+    threshold: fmtNum(level.threshold),
+  });
+  return `<span class="token-value ${level.className}" title="${esc(title)}">${text}</span>`;
+}
 function tokenLabelText(label) {
   const key = "token." + label;
   return I18N[currentLang][key] ? t(key) : (label || "-");
@@ -1747,7 +1772,7 @@ function renderRecent(recent) {
       <td>${esc(e.reasoning_effort || "-")}</td>
       <td class="num">${fmtMs(e.duration_ms)}</td>
       <td class="num">${fmtMs(e.ttft_ms)}</td>
-      <td class="num">${fmtNum(e.input_tokens)}</td>
+      <td class="num">${tokenValueHtml(e, e.input_tokens)}</td>
       <td class="num">${fmtNum(e.output_tokens)}</td>
       <td class="num" title="${esc(t("cost.exactTitle", { value: fmtCostExact(e.cost, e.currency) }))}">${esc(fmtCost(e.cost, e.currency))}</td>
       <td>${e.quota_status && e.quota_status !== "ok" ? badge(e.quota_status) : "-"}</td>
@@ -1843,7 +1868,7 @@ function renderDetail(data) {
     detailField("detail.cacheWrite", esc(fmtNum(event.cache_write_tokens))),
     detailField("recent.output", esc(fmtNum(event.output_tokens))),
     detailField("detail.reasoningTokens", esc(fmtNum(event.reasoning_tokens))),
-    detailField("detail.totalTokens", esc(fmtNum(event.total_tokens))),
+    detailField("detail.totalTokens", tokenValueHtml(event, event.total_tokens)),
   ];
 
   state.detailPayloads = {};

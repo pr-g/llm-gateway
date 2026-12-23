@@ -19,6 +19,7 @@ from .constants import (
 )
 from .model_metadata import (
     apply_model_metadata,
+    normalize_reasoning_levels,
 )
 from .providers import (
     ProviderSpec,
@@ -35,11 +36,166 @@ if TYPE_CHECKING:
     from .config import Config
 
 
+PROVIDER_OWNED_METADATA_FIELDS = frozenset(
+    (
+        "context_window",
+        "max_context_window",
+        "max_output_tokens",
+        "input_modalities",
+        "output_modalities",
+        "supported_reasoning_levels",
+        "default_reasoning_level",
+    )
+)
+
+CODEX_INPUT_MODALITIES = frozenset(("text", "image", "audio"))
+CODEX_REQUIRED_FIELDS = (
+    "slug",
+    "display_name",
+    "supported_reasoning_levels",
+    "shell_type",
+    "visibility",
+    "supported_in_api",
+    "priority",
+    "support_verbosity",
+    "truncation_policy",
+    "experimental_supported_tools",
+)
+CODEX_VISIBILITY_VALUES = frozenset(("list", "hide", "none"))
+
+
+def _has_instruction_template(entry: dict[str, object]) -> bool:
+    if entry.get("base_instructions"):
+        return True
+    messages = entry.get("model_messages")
+    return isinstance(messages, dict) and bool(
+        messages.get("instructions_template")
+    )
+
+
+def _catalog_template(entry: dict[str, object]) -> dict[str, object]:
+    template: dict[str, object] = {}
+    if entry.get("base_instructions"):
+        template["base_instructions"] = copy.deepcopy(
+            entry["base_instructions"]
+        )
+    if isinstance(entry.get("model_messages"), dict):
+        template["model_messages"] = copy.deepcopy(entry["model_messages"])
+    return template
+
+
+def _sanitize_codex_model_entry(entry: dict[str, object]) -> None:
+    modalities = entry.get("input_modalities")
+    if isinstance(modalities, list):
+        cleaned: list[str] = []
+        for raw in modalities:
+            modality = str(raw or "").strip().lower()
+            if modality in CODEX_INPUT_MODALITIES and modality not in cleaned:
+                cleaned.append(modality)
+        if cleaned:
+            entry["input_modalities"] = cleaned
+        else:
+            entry.pop("input_modalities", None)
+    levels = entry.get("supported_reasoning_levels")
+    if isinstance(levels, list):
+        normalized = normalize_reasoning_levels(levels)
+        entry["supported_reasoning_levels"] = normalized
+        if not normalized:
+            entry.pop("default_reasoning_level", None)
+    default_level = entry.get("default_reasoning_level")
+    if isinstance(default_level, str) and default_level.strip():
+        entry["default_reasoning_level"] = default_level.strip().lower()
+    else:
+        entry.pop("default_reasoning_level", None)
+
+
+def validate_codex_catalog(catalog: dict[str, object]) -> None:
+    models = catalog.get("models")
+    if not isinstance(models, list):
+        raise ValueError("codex catalog must contain a models list")
+    seen: set[str] = set()
+    for index, entry in enumerate(models):
+        if not isinstance(entry, dict):
+            raise ValueError(f"codex catalog model #{index} must be an object")
+        missing = [key for key in CODEX_REQUIRED_FIELDS if key not in entry]
+        if missing:
+            raise ValueError(
+                f"codex catalog model #{index} is missing fields: "
+                + ", ".join(missing)
+            )
+        slug = entry.get("slug")
+        if not isinstance(slug, str) or not slug.strip():
+            raise ValueError(f"codex catalog model #{index} has an empty slug")
+        if slug in seen:
+            raise ValueError(f"codex catalog has duplicate slug: {slug}")
+        seen.add(slug)
+        display_name = entry.get("display_name")
+        if not isinstance(display_name, str) or not display_name.strip():
+            raise ValueError(f"model `{slug}` has an empty display_name")
+        if not _has_instruction_template(entry):
+            raise ValueError(
+                f"model `{slug}` is missing base_instructions and "
+                "model_messages.instructions_template"
+            )
+        visibility = entry.get("visibility")
+        if visibility not in CODEX_VISIBILITY_VALUES:
+            raise ValueError(f"model `{slug}` has invalid visibility: {visibility}")
+        modalities = entry.get("input_modalities")
+        if modalities is not None and (
+            not isinstance(modalities, list)
+            or any(
+                not isinstance(item, str)
+                or item not in CODEX_INPUT_MODALITIES
+                for item in modalities
+            )
+        ):
+            raise ValueError(
+                f"model `{slug}` has invalid input_modalities: {modalities}"
+            )
+        default_level = entry.get("default_reasoning_level")
+        if default_level is not None and (
+            not isinstance(default_level, str) or not default_level.strip()
+        ):
+            raise ValueError(
+                f"model `{slug}` has invalid default_reasoning_level: "
+                f"{default_level!r}"
+            )
+        levels = entry.get("supported_reasoning_levels")
+        if not isinstance(levels, list):
+            raise ValueError(
+                f"model `{slug}` has invalid supported_reasoning_levels"
+            )
+        for level in levels:
+            if (
+                not isinstance(level, dict)
+                or not isinstance(level.get("effort"), str)
+                or not level["effort"].strip()
+                or not isinstance(level.get("description"), str)
+            ):
+                raise ValueError(
+                    f"model `{slug}` has invalid reasoning level: {level!r}"
+                )
+        priority = entry.get("priority")
+        if isinstance(priority, bool) or not isinstance(priority, int):
+            raise ValueError(f"model `{slug}` has invalid priority: {priority!r}")
+
+
+def project_codex_catalog(catalog: dict[str, object]) -> dict[str, object]:
+    projected = copy.deepcopy(catalog)
+    models = projected.get("models")
+    if isinstance(models, list):
+        for entry in models:
+            if isinstance(entry, dict):
+                _sanitize_codex_model_entry(entry)
+    return projected
+
+
 def build_codex_catalog(
     provider_models: list[dict[str, object]],
     existing_catalog: dict[str, object] | None,
     default_model: str,
     excluded_models: set[str],
+    fallback_template: dict[str, object] | None = None,
 ) -> dict[str, object]:
     existing_models = (existing_catalog or {}).get("models")
     existing_by_slug: dict[str, dict[str, object]] = {}
@@ -50,14 +206,17 @@ def build_codex_catalog(
 
     template_entry: dict[str, object] = {}
     for candidate in existing_by_slug.values():
-        if candidate.get("base_instructions"):
+        if _has_instruction_template(candidate):
             template_entry = candidate
             break
     if not template_entry:
         for item in provider_models:
-            if isinstance(item, dict) and item.get("base_instructions"):
+            if isinstance(item, dict) and _has_instruction_template(item):
                 template_entry = item
                 break
+    if not template_entry and fallback_template:
+        if _has_instruction_template(fallback_template):
+            template_entry = fallback_template
 
     merged: list[dict[str, object]] = []
     seen: set[str] = set()
@@ -82,6 +241,8 @@ def build_codex_catalog(
                 template_entry["model_messages"]
             )
         for key, value in prior.items():
+            if key in PROVIDER_OWNED_METADATA_FIELDS:
+                continue
             entry[key] = copy.deepcopy(value)
         for key, value in item.items():
             if key in (
@@ -145,9 +306,19 @@ class CatalogSyncer:
         self.config = config
         self.lock = threading.Lock()
         self.cached_catalog: dict[str, object] | None = None
+        self.cached_codex_catalog: dict[str, object] | None = None
         self.cached_at = 0.0
         self.provider_cache: dict[str, ProviderModelCache] = {}
+        self.catalog_template: dict[str, object] = {}
+        template = self._load_json(self._template_path())
+        if isinstance(template, dict) and _has_instruction_template(template):
+            self.catalog_template = template
         self._load_provider_cache()
+
+    def _template_path(self) -> Path:
+        return Path(self.config.model_cache_path).with_name(
+            "codex-catalog-template.json"
+        )
 
     def _cache_ttl(self) -> float:
         return max(30, self.config.catalog_refresh_interval_sec or 300)
@@ -557,34 +728,55 @@ class CatalogSyncer:
             )
         return changed
 
+    def _sync_locked(self, force: bool = False) -> dict[str, object]:
+        ttl = self._cache_ttl()
+        if (
+            not force
+            and self.cached_catalog is not None
+            and time.time() - self.cached_at < ttl
+        ):
+            return self.cached_catalog
+
+        target_path = (
+            Path(self.config.codex_catalog_path)
+            if self.config.codex_catalog_path
+            else None
+        )
+        existing = self._load_json(target_path) if target_path else None
+        provider_models = self._fetch_provider_catalog_models(force=force)
+        catalog = build_codex_catalog(
+            provider_models=provider_models,
+            existing_catalog=existing,
+            default_model=self.config.default_model,
+            excluded_models=self.config.excluded_models,
+            fallback_template=self.catalog_template,
+        )
+        codex_catalog = project_codex_catalog(catalog)
+        validate_codex_catalog(codex_catalog)
+        for entry in codex_catalog.get("models") or []:
+            if isinstance(entry, dict) and _has_instruction_template(entry):
+                template = _catalog_template(entry)
+                if template != self.catalog_template:
+                    self.catalog_template = template
+                    self._write_json_if_changed(
+                        self._template_path(), template
+                    )
+                break
+        if target_path and codex_catalog.get("models"):
+            self._write_if_changed(target_path, codex_catalog)
+        self.cached_catalog = catalog
+        self.cached_codex_catalog = codex_catalog
+        self.cached_at = time.time()
+        return catalog
+
     def sync(self, force: bool = False) -> dict[str, object]:
         with self.lock:
-            ttl = self._cache_ttl()
-            if (
-                not force
-                and self.cached_catalog is not None
-                and time.time() - self.cached_at < ttl
-            ):
-                return self.cached_catalog
+            return self._sync_locked(force)
 
-            target_path = (
-                Path(self.config.codex_catalog_path)
-                if self.config.codex_catalog_path
-                else None
-            )
-            existing = self._load_json(target_path) if target_path else None
-            provider_models = self._fetch_provider_catalog_models(force=force)
-            catalog = build_codex_catalog(
-                provider_models=provider_models,
-                existing_catalog=existing,
-                default_model=self.config.default_model,
-                excluded_models=self.config.excluded_models,
-            )
-            if target_path and catalog.get("models"):
-                self._write_if_changed(target_path, catalog)
-            self.cached_catalog = catalog
-            self.cached_at = time.time()
-            return catalog
+    def codex_catalog(self, force: bool = False) -> dict[str, object]:
+        with self.lock:
+            self._sync_locked(force)
+            return self.cached_codex_catalog or {"models": []}
 
     def snapshot(self) -> tuple[dict[str, object] | None, float]:
         with self.lock:

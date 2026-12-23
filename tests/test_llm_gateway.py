@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import calendar
+import copy
 import datetime
 import http.client
 import io
@@ -31,6 +32,7 @@ STREAM_DELAY = 0.4
 sys.path.insert(0, str(SERVICE_DIR))
 from llm_gateway import catalog as gw_catalog  # noqa: E402
 from llm_gateway import config as gw_config  # noqa: E402
+from llm_gateway import model_sources as gw_model_sources  # noqa: E402
 from llm_gateway import pricing as gw_pricing  # noqa: E402
 from llm_gateway import protocols as gw_protocols  # noqa: E402
 from llm_gateway import proxy as gw_proxy  # noqa: E402
@@ -365,6 +367,7 @@ class _SecondaryCatalogUpstream(BaseHTTPRequestHandler):
                     "display_name": "DeepSeek V4.1 Flash (secondary)",
                     "description": "via secondary",
                     "visibility": "list",
+                    "base_instructions": "base",
                 },
                 {
                     "slug": "legacy/MiniMax-M2.7",
@@ -3502,6 +3505,242 @@ class UsageStatsUnitTests(unittest.TestCase):
         )
         self.assertEqual(entry["default_reasoning_level"], "max")
 
+    def test_models_dev_provider_metadata_conversion(self):
+        entry = {
+            "id": "gpt-6-sol",
+            "modalities": {
+                "input": [
+                    "text",
+                    "image/jpeg",
+                    "image/png",
+                    "application/pdf",
+                ],
+                "output": ["text"],
+            },
+            "capabilities": {
+                "reasoning": {
+                    "supported": True,
+                    "default": {"type": "effort", "value": "max"},
+                    "effort": [
+                        "none",
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                    ],
+                }
+            },
+            "limit": {
+                "context": 1050000,
+                "input": 922000,
+                "output": 128000,
+            },
+            "cost": {
+                "text": {
+                    "input": {
+                        "price": 2,
+                        "cache": {
+                            "read": 0.2,
+                            "write": {"30m": 2.5, "12h": 5},
+                        },
+                        "overrides": [
+                            {
+                                "when": {"context": {"gt": 272000}},
+                                "price": 4,
+                                "cache": {
+                                    "read": 0.4,
+                                    "write": {"30m": 5},
+                                },
+                            }
+                        ],
+                    },
+                    "output": {
+                        "price": 10,
+                        "overrides": [
+                            {
+                                "when": {"context": {"gt": 272000}},
+                                "price": 15,
+                            }
+                        ],
+                    },
+                }
+            },
+        }
+        metadata = gw_model_sources.normalize_models_dev_model(entry)
+        self.assertEqual(metadata["context_window"], 1050000)
+        self.assertEqual(metadata["max_output_tokens"], 128000)
+        self.assertEqual(
+            metadata["input_modalities"], ["text", "image", "pdf"]
+        )
+        self.assertEqual(metadata["output_modalities"], ["text"])
+        self.assertEqual(
+            metadata["supported_reasoning_levels"],
+            ["none", "low", "medium", "high", "xhigh", "max"],
+        )
+        self.assertEqual(metadata["default_reasoning_level"], "max")
+        pricing = metadata["pricing"]
+        self.assertEqual(pricing["currency"], "USD")
+        self.assertEqual(pricing["input"], 2)
+        self.assertEqual(pricing["output"], 10)
+        self.assertEqual(pricing["cache_read"], 0.2)
+        self.assertEqual(pricing["cache_write"], 2.5)
+        self.assertEqual(len(pricing["tiers"]), 2)
+        self.assertEqual(pricing["tiers"][0]["max_input_tokens"], 272000)
+        self.assertEqual(pricing["tiers"][0]["input"], 2)
+        self.assertEqual(pricing["tiers"][1]["input"], 4)
+        self.assertEqual(pricing["tiers"][1]["output"], 15)
+
+    def test_models_dev_model_array_and_fallback(self):
+        provider_models = [
+            {
+                "id": "gpt-5.2",
+                "limit": {"context": 400000, "output": 128000},
+                "modalities": {"input": ["text", "image"], "output": ["text"]},
+                "capabilities": {
+                    "reasoning": {
+                        "supported": True,
+                        "effort": ["none", "low", "medium", "high", "xhigh"],
+                    }
+                },
+            }
+        ]
+        snapshot = gw_model_sources.find_models_dev_model(
+            provider_models, "gpt-5.2-2025-12-11"
+        )
+        assert snapshot is not None
+        self.assertEqual(snapshot["context_window"], 400000)
+        self.assertEqual(
+            snapshot["supported_reasoning_levels"],
+            ["none", "low", "medium", "high", "xhigh"],
+        )
+
+        model_toml = """
+        schema = 2
+        name = "GPT-5.3 Codex Spark"
+
+        [modalities]
+        input = ["text", "image/png", "application/pdf"]
+        output = ["text"]
+
+        [capabilities]
+        reasoning = { supported = true }
+
+        [limit]
+        context = 128_000
+        output = 32_000
+        """
+        metadata = gw_model_sources.resolve_model_metadata(
+            "gpt-5.3-codex-spark",
+            provider_models=provider_models,
+            model_toml=model_toml,
+        )
+        self.assertEqual(metadata["context_window"], 128000)
+        self.assertEqual(metadata["max_output_tokens"], 32000)
+        self.assertEqual(
+            metadata["input_modalities"], ["text", "image", "pdf"]
+        )
+
+    def test_litellm_metadata_conversion(self):
+        entry = {
+            "max_input_tokens": 128000,
+            "max_output_tokens": 128000,
+            "supports_vision": True,
+            "supports_pdf_input": True,
+            "supports_reasoning": True,
+            "supports_xhigh_reasoning_effort": True,
+            "supports_max_reasoning_effort": True,
+            "input_cost_per_token": 1.75e-6,
+            "output_cost_per_token": 1.4e-5,
+            "cache_read_input_token_cost": 1.75e-7,
+            "cache_creation_input_token_cost": 2e-6,
+            "input_cost_per_token_above_272k_tokens": 3.5e-6,
+            "output_cost_per_token_above_272k_tokens": 2.1e-5,
+        }
+        metadata = gw_model_sources.normalize_litellm_entry(entry)
+        self.assertEqual(metadata["context_window"], 128000)
+        self.assertEqual(metadata["max_output_tokens"], 128000)
+        self.assertEqual(
+            metadata["input_modalities"], ["text", "image", "pdf"]
+        )
+        self.assertEqual(
+            metadata["supported_reasoning_levels"],
+            ["low", "medium", "high", "xhigh", "max"],
+        )
+        pricing = metadata["pricing"]
+        self.assertEqual(pricing["input"], 1.75)
+        self.assertEqual(pricing["output"], 14.0)
+        self.assertEqual(pricing["cache_read"], 0.175)
+        self.assertEqual(pricing["cache_write"], 2.0)
+        self.assertEqual(pricing["tiers"][0]["max_input_tokens"], 272000)
+        self.assertEqual(pricing["tiers"][1]["input"], 3.5)
+
+    def test_metadata_resolution_uses_provider_then_model_then_litellm(self):
+        provider_models = {
+            "models": {
+                "gpt-5.2": {
+                    "limit": {"context": 400000, "output": 128000},
+                    "modalities": {
+                        "input": ["text", "image"],
+                        "output": ["text"],
+                    },
+                }
+            }
+        }
+        litellm_entry = {
+            "max_input_tokens": 272000,
+            "max_output_tokens": 64000,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "input_cost_per_token": 1.75e-6,
+            "output_cost_per_token": 1.4e-5,
+        }
+        metadata = gw_model_sources.resolve_model_metadata(
+            "gpt-5.2",
+            provider_models=provider_models,
+            litellm_entry=litellm_entry,
+        )
+        self.assertEqual(metadata["context_window"], 400000)
+        self.assertEqual(metadata["max_output_tokens"], 128000)
+        self.assertEqual(
+            metadata["supported_reasoning_levels"],
+            ["low", "medium", "high"],
+        )
+        self.assertEqual(metadata["pricing"]["input"], 1.75)
+
+        entry = gw_model_sources.to_provider_model_entry(
+            "gpt-5.2", metadata
+        )
+        self.assertEqual(entry["id"], "gpt-5.2")
+        self.assertEqual(entry["context_window"], 400000)
+        self.assertEqual(entry["max_output_tokens"], 128000)
+        pricing_entry = gw_model_sources.to_pricing_entry(metadata)
+        assert pricing_entry is not None
+        self.assertEqual(pricing_entry["input"], 1.75)
+        self.assertEqual(pricing_entry["currency"], "USD")
+
+    def test_litellm_markdown_conversion(self):
+        markdown = """
+# GPT-6 Sol API Pricing
+
+GPT-6 Sol costs $2.00 per 1M input tokens and $10.00 per 1M output tokens on OpenAI, with cache reads at $0.20 and cache writes at $2.50 per 1M tokens.
+
+- Context window: 922,000 tokens
+- Max output: 128,000 tokens
+
+## Features
+
+Supported: Function calling, Structured output, Image input, PDF input, Reasoning.
+"""
+        metadata = gw_model_sources.normalize_litellm_markdown(markdown)
+        self.assertEqual(metadata["context_window"], 922000)
+        self.assertEqual(metadata["max_output_tokens"], 128000)
+        self.assertEqual(
+            metadata["input_modalities"], ["text", "image", "pdf"]
+        )
+        self.assertEqual(metadata["pricing"]["input"], 2.0)
+        self.assertEqual(metadata["pricing"]["cache_write"], 2.5)
+
     def test_reasoning_profile_registry_and_provider_config(self):
         registry = {
             "internal": {
@@ -3669,11 +3908,17 @@ class UsageStatsUnitTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            (root / "models.json").write_text(
+                json.dumps(
+                    {"models": [{"slug": "seed", "base_instructions": "base"}]}
+                ),
+                encoding="utf-8",
+            )
             syncer = gw_catalog.CatalogSyncer(gw_config.Config(config_path))
             payloads = {
                 "http://custom.invalid/v1/models": {
                     "data": [
-                        {"id": "MiniMax-M4"},
+                        {"id": "MiniMax-M4", "base_instructions": "base"},
                         {"id": "DeepSeek-Flash"},
                     ]
                 },
@@ -3831,6 +4076,7 @@ class UsageStatsUnitTests(unittest.TestCase):
                                             "Custom MiniMax · DeepSeek-Flash"
                                         ),
                                         "visibility": "list",
+                                        "base_instructions": "base",
                                     }
                                 ],
                                 "source_url": (
@@ -3901,6 +4147,7 @@ class UsageStatsUnitTests(unittest.TestCase):
                     "id": "deepseek-flash",
                     "name": "DeepSeek-V4.1-Flash",
                     "context_window": 1048576,
+                    "base_instructions": "base",
                     "effort": {
                         "supported_levels": ["low", "high", "max"],
                         "default_level": "high",
@@ -3926,6 +4173,12 @@ class UsageStatsUnitTests(unittest.TestCase):
                         ],
                         "stats": {"enabled": False},
                     }
+                ),
+                encoding="utf-8",
+            )
+            (root / "models.llm.json").write_text(
+                json.dumps(
+                    {"models": [{"slug": "seed", "base_instructions": "base"}]}
                 ),
                 encoding="utf-8",
             )
@@ -4049,6 +4302,89 @@ class UsageStatsUnitTests(unittest.TestCase):
         )
         slugs = {item["slug"] for item in catalog["models"]}
         self.assertEqual(slugs, {"secondary/Example-Model"})
+
+    def test_catalog_does_not_reuse_stale_provider_metadata(self):
+        canonical = gw_catalog.build_codex_catalog(
+            provider_models=[
+                {
+                    "slug": "sub2api/new-model",
+                    "input_modalities": ["text", "image", "pdf", "video"],
+                    "supported_reasoning_levels": [],
+                    "default_reasoning_level": "",
+                }
+            ],
+            existing_catalog={
+                "models": [
+                    {
+                        "slug": "sub2api/new-model",
+                        "base_instructions": "keep",
+                        "context_window": 999,
+                        "supported_reasoning_levels": [
+                            {"effort": "low", "description": ""}
+                        ],
+                        "default_reasoning_level": "low",
+                    }
+                ]
+            },
+            default_model="sub2api/new-model",
+            excluded_models=set(),
+        )
+        self.assertEqual(
+            canonical["models"][0]["input_modalities"],
+            ["text", "image", "pdf", "video"],
+        )
+        catalog = gw_catalog.project_codex_catalog(canonical)
+        entry = catalog["models"][0]
+        self.assertEqual(entry["base_instructions"], "keep")
+        self.assertEqual(entry["context_window"], 272000)
+        self.assertEqual(entry["supported_reasoning_levels"], [])
+        self.assertNotIn("default_reasoning_level", entry)
+        self.assertEqual(entry["input_modalities"], ["text", "image"])
+
+    def test_catalog_uses_fallback_instruction_template(self):
+        catalog = gw_catalog.build_codex_catalog(
+            provider_models=[{"slug": "sub2api/new-model"}],
+            existing_catalog=None,
+            default_model="sub2api/new-model",
+            excluded_models=set(),
+            fallback_template={
+                "base_instructions": "fallback instructions",
+            },
+        )
+        entry = catalog["models"][0]
+        self.assertEqual(entry["base_instructions"], "fallback instructions")
+
+    def test_codex_catalog_validation_rejects_invalid_entries(self):
+        valid = {
+            "models": [
+                {
+                    "slug": "sub2api/example",
+                    "display_name": "sub2api/example",
+                    "supported_reasoning_levels": [],
+                    "shell_type": "shell_command",
+                    "visibility": "list",
+                    "supported_in_api": True,
+                    "priority": 1,
+                    "support_verbosity": False,
+                    "truncation_policy": {"mode": "tokens", "limit": 10000},
+                    "experimental_supported_tools": [],
+                    "input_modalities": ["text", "image"],
+                    "base_instructions": "instructions",
+                }
+            ]
+        }
+        gw_catalog.validate_codex_catalog(valid)
+        invalid_cases = (
+            ("default_reasoning_level", ""),
+            ("input_modalities", ["text", "pdf"]),
+            ("base_instructions", None),
+            ("visibility", "visible"),
+        )
+        for key, value in invalid_cases:
+            broken = copy.deepcopy(valid)
+            broken["models"][0][key] = value
+            with self.assertRaises(ValueError):
+                gw_catalog.validate_codex_catalog(broken)
 
     def test_chat_translation_maps_reasoning_effort(self):
         cases = {
@@ -6514,6 +6850,10 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertIn("if (dateRangePicker !== picker) return;", dashboard_js)
         self.assertIn('"dateRange.placeholder": "选择日期（支持单日）"', dashboard_i18n)
         self.assertIn('id="themeToggle"', dashboard)
+        self.assertIn("TOKEN_SEVERITY_LEVELS", dashboard_js)
+        self.assertIn("tokenValueHtml", dashboard_js)
+        self.assertIn('"tokens.severityTitle": "总 Token {total}（达到 {threshold} 阈值）"', dashboard_i18n)
+        self.assertIn(".token-value.token-high", dashboard_css)
         self.assertIn('class="table-scroll table-scroll-daily"', dashboard)
         self.assertIn('class="table-scroll table-scroll-recent"', dashboard)
         self.assertIn('class="page-shell-header"', dashboard)

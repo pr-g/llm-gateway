@@ -412,7 +412,8 @@ latency/TTFT/success/cache trends, daily details, model share, and paginated rec
 Stats refresh every 60 seconds while recent calls update only on expand, pagination, filter,
 or manual refresh, and the dashboard supports light/dark themes. The expanded recent-calls
 table shows at least 10 rows. Recent calls show reasoning effort; click any row to open
-request metadata. Content defaults to the client request and
+request metadata. Total tokens of 200K / 400K / 600K or more are marked elevated (amber),
+high (orange), and critical (red). Content defaults to the client request and
 client response, with an "Upstream (translated)" tab for the translated upstream request
 and raw upstream response (formatted JSON, copy button, and truncation/expiry notices).
 

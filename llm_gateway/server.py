@@ -400,7 +400,7 @@ class GatewayHandler(ProxyMixin, BaseHTTPRequestHandler):
             )
             return
         if route == "/v1/model_catalog.json":
-            catalog = self.syncer.sync(force=False)
+            catalog = self.syncer.codex_catalog(force=False)
             self._send_json(200, catalog)
             return
         if route == "/v1/models":

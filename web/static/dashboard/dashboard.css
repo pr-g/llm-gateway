@@ -212,6 +212,9 @@ select, .btn {
 .badge.ok { background: var(--green-soft); color: var(--green); }
 .badge.warning { background: var(--amber-soft); color: var(--amber); }
 .badge.exceeded, .badge.blocked { background: var(--red-soft); color: var(--red); }
+.token-value.token-elevated { color: var(--amber); font-weight: 600; }
+.token-value.token-high { color: var(--orange); font-weight: 600; }
+.token-value.token-critical { color: var(--red); font-weight: 600; }
 .section-title {
   display: flex; align-items: center; justify-content: space-between;
   margin: 18px 0 10px; gap: 10px;
