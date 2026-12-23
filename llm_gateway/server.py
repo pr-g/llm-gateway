@@ -269,10 +269,7 @@ class GatewayHandler(ProxyMixin, BaseHTTPRequestHandler):
             )
             return False
 
-        if method == "POST" and route in (
-            "/api/access/apply",
-            "/api/access/revoke",
-        ):
+        if method == "POST" and route.startswith("/api/"):
             return True
 
         if method == "GET" and (
@@ -287,14 +284,12 @@ class GatewayHandler(ProxyMixin, BaseHTTPRequestHandler):
                 "/admin/models",
                 "/admin/system",
                 "/admin/api-keys",
-                "/api/admin/overview",
                 "/health",
                 "/healthz",
-                "/api/hello",
                 "/v1/models",
                 "/v1/model_catalog.json",
             )
-            or route.startswith("/api/stats/")
+            or route.startswith("/api/")
             or route.startswith("/static/")
             or route.startswith("/vendor/")
         ):
@@ -400,7 +395,20 @@ class GatewayHandler(ProxyMixin, BaseHTTPRequestHandler):
             )
             return
         if route == "/v1/model_catalog.json":
-            catalog = self.syncer.codex_catalog(force=False)
+            try:
+                catalog = self.syncer.codex_catalog(force=False)
+            except Exception as exc:
+                LOG.warning("model catalog request failed", exc_info=True)
+                self._send_json(
+                    502,
+                    {
+                        "error": {
+                            "message": str(exc),
+                            "type": "api_error",
+                        }
+                    },
+                )
+                return
             self._send_json(200, catalog)
             return
         if route == "/v1/models":

@@ -4,6 +4,7 @@ const page = pathName.startsWith('/admin/')
   : (pathName === '/token' || pathName === '/token.html' ? 'api-keys' : 'providers');
 const app = document.getElementById('app');
 const banner = document.getElementById('banner');
+const refreshModelsBtn = document.getElementById('refreshModelsBtn');
 const themeToggle = document.getElementById('themeToggle');
 const THEME_KEY = 'llm-gateway-theme';
 const LANG_KEY = 'llm-gateway-lang';
@@ -259,6 +260,24 @@ async function load() {
   } catch (err) {
     app.innerHTML = `<div class="card empty">${esc(t('loadFailed', { message: err.message }))}</div>`;
     showBanner(err.message, 'error');
+  }
+}
+async function refreshModels() {
+  if (!refreshModelsBtn) return;
+  refreshModelsBtn.disabled = true;
+  showBanner(t('refreshingModels'), 'warn');
+  try {
+    const result = await getJSON('/api/models/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    await load();
+    showBanner(t('modelsRefreshed', { count: result.count || 0 }), 'ok');
+  } catch (err) {
+    showBanner(t('modelsRefreshFailed', { message: err.message }), 'error');
+  } finally {
+    refreshModelsBtn.disabled = false;
   }
 }
 function renderProviders(data) {
@@ -1168,10 +1187,7 @@ function render() {
   else if (page === 'api-keys') renderApiKeys(overview);
   else renderProviders(overview);
 }
-document.getElementById('reloadBtn').addEventListener('click', () => {
-  showBanner(t('reloading'), 'warn');
-  load().then(() => showBanner(t('reloaded'), 'ok'));
-});
+if (refreshModelsBtn) refreshModelsBtn.addEventListener('click', refreshModels);
 syncThemeButton();
 applyLanguage();
 load();

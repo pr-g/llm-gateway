@@ -132,11 +132,6 @@ def validate_codex_catalog(catalog: dict[str, object]) -> None:
         display_name = entry.get("display_name")
         if not isinstance(display_name, str) or not display_name.strip():
             raise ValueError(f"model `{slug}` has an empty display_name")
-        if not _has_instruction_template(entry):
-            raise ValueError(
-                f"model `{slug}` is missing base_instructions and "
-                "model_messages.instructions_template"
-            )
         visibility = entry.get("visibility")
         if visibility not in CODEX_VISIBILITY_VALUES:
             raise ValueError(f"model `{slug}` has invalid visibility: {visibility}")

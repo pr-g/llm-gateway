@@ -445,13 +445,11 @@ The gateway binds to `127.0.0.1` by default. For access from other computers, se
 An example is included in `config.example.json`.
 
 - `access.allowed_ips` is a CIDR allowlist; loopback is always allowed.
-- Read-only GET pages and APIs (dashboard, `/admin/*`, stats, health, model lists) are open
-  to allowlisted clients.
-- Model calls and admin POST operations (including `/api/models/refresh`) require an API
-  key when `access.user_tokens` is configured, including from loopback.
-- `/admin/api-keys`, `POST /api/access/apply`, and `POST /api/access/revoke` allow
-  allowlisted clients to request or revoke keys. Set `access.apply_enabled: false` to
-  disable only new self-service requests.
+- Dashboard, `/admin/*`, `/api/*` (stats, model management, API key management), health,
+  and model lists are open to allowlisted clients without an API key.
+- Model calls (`/v1/*`) require an API key when `access.user_tokens` is configured,
+  including from loopback.
+- Set `access.apply_enabled: false` to disable only new API key applications.
 - Accepted credentials: `Authorization: Bearer <token>`, `x-api-key: <token>`,
   `?token=<token>`, or the gateway cookie. Dynamic keys are stored as SHA-256 hashes in
   `~/.local/state/llm-gateway/access-tokens.json` (mode `0600`), together with the label,

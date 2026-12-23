@@ -4357,6 +4357,17 @@ Supported: Function calling, Structured output, Image input, PDF input, Reasonin
         entry = catalog["models"][0]
         self.assertEqual(entry["base_instructions"], "fallback instructions")
 
+    def test_catalog_allows_missing_instruction_template(self):
+        catalog = gw_catalog.build_codex_catalog(
+            provider_models=[{"slug": "sub2api/new-model"}],
+            existing_catalog=None,
+            default_model="sub2api/new-model",
+            excluded_models=set(),
+        )
+        projected = gw_catalog.project_codex_catalog(catalog)
+        gw_catalog.validate_codex_catalog(projected)
+        self.assertNotIn("base_instructions", projected["models"][0])
+
     def test_codex_catalog_validation_rejects_invalid_entries(self):
         valid = {
             "models": [
@@ -4372,7 +4383,6 @@ Supported: Function calling, Structured output, Image input, PDF input, Reasonin
                     "truncation_policy": {"mode": "tokens", "limit": 10000},
                     "experimental_supported_tools": [],
                     "input_modalities": ["text", "image"],
-                    "base_instructions": "instructions",
                 }
             ]
         }
@@ -4380,7 +4390,6 @@ Supported: Function calling, Structured output, Image input, PDF input, Reasonin
         invalid_cases = (
             ("default_reasoning_level", ""),
             ("input_modalities", ["text", "pdf"]),
-            ("base_instructions", None),
             ("visibility", "visible"),
         )
         for key, value in invalid_cases:
@@ -6557,6 +6566,9 @@ class EndToEndGatewayTests(unittest.TestCase):
             self.assertIn('theme-icon-sun', page)
             if path == "/admin/models":
                 self.assertIn("费用配置", admin_i18n)
+                self.assertIn('id="refreshModelsBtn"', page)
+                self.assertNotIn('id="reloadBtn"', page)
+                self.assertIn("/api/models/refresh", admin_js)
                 self.assertIn("adapter_summary", admin_js)
                 self.assertIn("model-filter-bar", admin_css)
                 self.assertIn("catalog-table", admin_css)
@@ -7336,10 +7348,18 @@ class AccessControlTests(unittest.TestCase):
             self.assertEqual(status, 200, route)
 
         status, _, body = gateway.post("/api/models/refresh", {})
-        self.assertEqual(status, 401)
-        self.assertEqual(
-            json.loads(body)["error"]["type"], "authentication_error"
+        self.assertEqual(status, 200)
+        self.assertIn("models", json.loads(body))
+        status, _, body = gateway.post(
+            "/api/admin/models/visibility", {}
         )
+        self.assertEqual(status, 400)
+        status, _, _ = gateway.post(
+            "/api/admin/models/visibility",
+            {},
+            headers={"Authorization": "Bearer test-access-token"},
+        )
+        self.assertEqual(status, 400)
 
         status, headers, _ = gateway.get(
             "/dashboard?token=test-access-token",

@@ -415,11 +415,10 @@ Profile 本身可配置：内置 `generic` 与 `deepseek` 预设可直接按名�
 `access.allowed_ips` 与 `access.user_tokens`；示例见 `config.example.json`。
 
 - `access.allowed_ips` 为 CIDR 白名单，回环地址始终允许。
-- 看板、`/admin/*`、统计、健康检查、模型列表等只读 GET 页面/接口对白名单内客户端开放。
-- 配置 `access.user_tokens` 后，模型调用与管理 POST（含 `/api/models/refresh`）均需
-  API Key，本机回环也不例外。
-- `/admin/api-keys`、`POST /api/access/apply` 与 `POST /api/access/revoke` 允许白名单内
-  客户端自助申请或撤销 Key；`access.apply_enabled: false` 只关闭新申请。
+- 看板、`/admin/*`、`/api/*`（统计、模型管理、API Key 管理等）、健康检查和模型列表
+  对白名单内客户端开放，不需要 API Key。
+- 配置 `access.user_tokens` 后，模型调用（`/v1/*`）需 API Key，本机回环也不例外。
+- `access.apply_enabled: false` 只关闭新 API Key 申请。
 - 支持 `Authorization: Bearer <token>`、`x-api-key: <token>`、`?token=<token>` 或
   Cookie。动态 Key 以 SHA-256 哈希存储在
   `~/.local/state/llm-gateway/access-tokens.json`（权限 `0600`），同时保存标签、签发/撤销
