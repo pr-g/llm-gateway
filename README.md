@@ -80,10 +80,13 @@ quota evaluation, and analytics live under `stats/`.
   streaming, tools, thinking, and usage.
 - **Upstream-driven model metadata**: model lists, context windows, modalities, maximum
   output, and reasoning levels come from upstream `catalog_url` or `/v1/models` and are
-  cached locally. Static `models` is fallback only.
+  cached locally. Static `models` is fallback only. `GET /v1/models` also exposes
+  `context_window`, `max_output_tokens`, input/output modalities, `supported_reasoning_levels`,
+  `default_reasoning_level`, and `native_protocols`.
 - **Usage and cost accounting**: records provider, model, route, client, user label,
-  request ID, status, latency, TTFT, protocol outcome, token breakdown, and estimated cost.
-  Prompts and responses are never stored.
+  request ID, reasoning effort, status, latency, TTFT, protocol outcome, token breakdown,
+  and estimated cost. By default, each call's input, translated upstream request, and
+  response body are zlib-compressed in local SQLite with retention and row caps.
 - **Local dashboard and admin pages**: usage KPIs, quota progress, trends, model share,
   daily details, recent calls, model catalog, provider status, and API key self-service,
   history, and revocation.
@@ -248,6 +251,16 @@ wins and other providers are unaffected:
 }
 ```
 
+`reasoning_profile` only maps requested effort levels into the upstream request shape; it
+does not declare which levels a model supports. VS Code Custom Endpoint only shows the
+Thinking Effort picker when `chatLanguageModels.json` explicitly declares `thinking` and
+`supportsReasoningEffort` (plus `reasoningEffortFormat` for the chosen protocol). The admin
+template reads levels from the model catalog and writes these fields for the default-model example. Catalog
+levels come from upstream metadata, catalog defaults, and provider `model_defaults`; use
+`model_defaults.reasoning_levels` / `default_reasoning_level` to override them for
+DeepSeek, Hermes, or other OpenAI-compatible models, then run `sync-models` and regenerate
+the example or query `/v1/models`.
+
 Vendor-specific token-limit fields are normalized by per-provider metadata adapters into
 `context_window` / `max_context_window` and `max_output_tokens`. Each adapter only reads its
 own vendor's fields (for example `max_input_tokens` / `max_tokens` for Anthropic,
@@ -354,18 +367,54 @@ without forwarding upstream. Quota state is shown in the dashboard and returned 
 
 - Usage is stored in `~/.local/state/llm-gateway/usage.db` (SQLite WAL), retained for 180
   days by default.
-- Only request metadata and token/cost data are stored; prompts, responses, plaintext API
-  keys, and secrets are not.
+- Metadata and content use separate tables: metadata in `usage_events`, content in
+  `request_records`, linked by `event_id`. Content includes the client request, translated
+  upstream request, raw upstream response (recorded when adapted or normalized; identical
+  to the client response for native passthrough), and response body sent to the client
+  (raw SSE for streaming); each field is truncated at `max_bytes` and zlib-compressed
+  before storage. Plaintext API keys and upstream secrets are never stored.
+- `stats.records` controls content recording and cleanup:
+
+```json
+{
+  "stats": {
+    "records": {
+      "enabled": true,
+      "retention_days": 30,
+      "max_bytes": 2097152,
+      "max_rows": 2000,
+      "max_total_bytes": 5368709120
+    }
+  }
+}
+```
+
+With `enabled: false`, only metadata and token/cost data are kept. `max_bytes` caps each
+payload field (`0` disables truncation), `max_rows` caps the content table (`0` means
+unlimited), and `max_total_bytes` caps total compressed content size (default 5GB, `0`
+means unlimited). Expired or excess content is removed at startup, immediately when a
+write exceeds `max_total_bytes` (oldest first), during periodic maintenance, and by
+`llm-gateway-service prune-stats`; metadata remains under `stats.retention_days`.
 - Logs rotate in-process (`10 MB` × `5` by default). Query-string `token` values are
   redacted.
-- `GET /api/stats/storage` and the dashboard footer show row count, retention, and disk use.
+- `GET /api/stats/storage` and the dashboard footer show metadata/content rows, retention,
+  and disk use. `GET /api/stats/request?id=<event_id>` (or `?request_id=<request_id>`)
+  returns one event with decoded payloads.
+- Stored content can contain prompts and responses. The dashboard and stats API follow the
+  gateway's existing GET access policy (listen host and `access.allowed_ips`); bind to a
+  trusted interface or disable `stats.records` when the dashboard is shared.
 
 ## Dashboard and Admin
 
 Open `http://127.0.0.1:8787/dashboard` or run `llm-gateway-service ui`. The dashboard
 includes KPI comparisons, monthly quota overview, month-end forecast, token/cost trends,
 latency/TTFT/success/cache trends, daily details, model share, and paginated recent calls.
-It refreshes every 60 seconds and supports light/dark themes.
+Stats refresh every 60 seconds while recent calls update only on expand, pagination, filter,
+or manual refresh, and the dashboard supports light/dark themes. The expanded recent-calls
+table shows at least 10 rows. Recent calls show reasoning effort; click any row to open
+request metadata. Content defaults to the client request and
+client response, with an "Upstream (translated)" tab for the translated upstream request
+and raw upstream response (formatted JSON, copy button, and truncation/expiry notices).
 
 Management pages:
 
@@ -384,6 +433,7 @@ Stats API:
 | `GET /api/stats/models` | `range` or `from`/`to`; filters |
 | `GET /api/stats/daily` | `range` or `from`/`to`; filters |
 | `GET /api/stats/recent` | `limit`, `offset`, date filters, `result`, `request_id` |
+| `GET /api/stats/request` | `id` (event ID) or `request_id`; returns metadata and payload details |
 | `GET /api/stats/quotas` | Quota rules, current usage, alerts, forecast |
 | `GET /api/stats/storage` | Row count, retention, disk usage |
 
@@ -446,10 +496,16 @@ VS Code (Custom Endpoint):
 1. Issue a dedicated key at `/admin/api-keys`; do not share one key between multiple users.
 2. Run `Chat: Manage Language Models` from the Command Palette, choose `Add Models` →
    `Custom Endpoint`, enter the newly issued key, and prefer the `Responses` API type.
-3. Use the full API path as the model `url` and set `statefulResponses: false` in
-   `chatLanguageModels.json`. The page generates a copyable template from the current
-   origin, default model, and capabilities. If the page is opened locally, first set
-   **Public gateway address** to an address the other user can reach.
+3. Use the full API path as the model `url`. The page generates a copyable example for the
+   default model, preferring Responses when supported and falling back to Messages or Chat
+   Completions otherwise, with `thinking`, `supportsReasoningEffort`,
+   `reasoningEffortFormat`, and `statefulResponses: false` written as needed. Add other
+   models in the same format. If the page is opened locally, first set **Public gateway
+   address** to an address the other user can reach.
+
+If a model's catalog levels are missing or do not match what the model actually accepts,
+set the provider's `model_defaults.reasoning_levels` / `default_reasoning_level`, run
+`llm-gateway-service sync-models`, then regenerate the example or query `/v1/models`.
 
 Shared connection details:
 
@@ -464,6 +520,13 @@ Shared connection details:
 The Custom Endpoint model `url` must include the complete path, such as
 `/v1/responses`, not only the Base URL. Never write a plaintext key into a
 `chatLanguageModels.json` file that may be committed.
+
+Protocol guidance: prefer `Responses` for VS Code Custom Endpoint / Codex when the model
+supports it (natively or through an enabled compatibility adapter) for the fullest
+reasoning, tool, and streaming support; use Anthropic Messages for Claude Code; use Chat
+Completions for other OpenAI-compatible clients or chat-only models. The admin page marks
+the recommended option and shows the same guidance; the generated example automatically
+uses the matching protocol and full URL for the default model.
 
 ## Operations
 
@@ -496,6 +559,9 @@ creates a GitHub Release with `llm-gateway-<version>.tar.gz` and a `.sha256` che
 - Store upstream credentials in environment variables or `~/.config/llm-gateway/env`
   (`chmod 600`); never commit them.
 - Do not put gateway API keys in client config files that may be committed.
-- Stats and logs omit prompt/response bodies, plaintext keys, and secrets; token-bearing
-  query strings are redacted in access logs.
+- Stats and logs omit plaintext keys and secrets; token-bearing query strings are redacted
+  in access logs.
+- When `stats.records` is enabled, request/response bodies are zlib-compressed in the local
+  `usage.db` (mode `0600`), retained for 30 days and capped at 2000 rows and 5GB total by
+  default. Set `stats.records.enabled` to `false` if content storage is not wanted.
 - Dashboard responses include `Referrer-Policy: no-referrer`.

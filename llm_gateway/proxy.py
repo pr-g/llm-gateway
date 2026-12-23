@@ -4,7 +4,8 @@ import http.client
 import json
 import threading
 import time
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Callable
 
 from .constants import LOG
 from .errors import UnsupportedFeatureError
@@ -13,12 +14,14 @@ from .protocols import (
     anthropic_messages_to_responses_json,
     build_chat_tool_bindings,
     chat_completions_to_responses_json,
+    normalize_responses_payload,
     responses_to_anthropic_messages,
     responses_to_chat_completions,
     stream_anthropic_messages_as_responses,
     stream_chat_completions_as_responses,
 )
 from .providers import ProviderSpec
+from .reasoning import extract_reasoning_effort
 from .routing import (
     RouteDecision,
     native_protocol_label,
@@ -28,10 +31,74 @@ from .routing import (
 from .stats import QuotaEvaluation, UsageMetrics, UsageTap
 
 
+@dataclass
+class _ProxyResult:
+    status: int
+    error_type: str
+    metrics: UsageMetrics
+    upstream_request_body: str = ""
+    upstream_response_body: str = ""
+    response_body: str = ""
+
+
+class _PayloadBuffer:
+    def __init__(self, limit: int):
+        self.limit = max(0, int(limit or 0))
+        self._chunks: list[bytes] = []
+        self._size = 0
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        if self.limit > 0:
+            remaining = self.limit - self._size
+            if remaining <= 0:
+                return
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
+        self._chunks.append(chunk)
+        self._size += len(chunk)
+
+    def text(self) -> str:
+        return b"".join(self._chunks).decode("utf-8", errors="replace")
+
+
+class _CaptureReader:
+    def __init__(
+        self, response: Any, buffer: _PayloadBuffer | None
+    ) -> None:
+        self._response = response
+        self._buffer = buffer
+
+    def read1(self, size: int = -1) -> bytes:
+        chunk = self._response.read1(size)
+        if chunk and self._buffer is not None:
+            self._buffer.feed(chunk)
+        return chunk
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._response, name)
+
+
 class ProxyMixin:
     _quota_log_lock = threading.Lock()
     _quota_log_times: dict[tuple[str, str, str], float] = {}
     _quota_log_interval_sec = 600.0
+
+    def _payload_capture_enabled(self) -> bool:
+        return bool(
+            getattr(self.stats, "enabled", False)
+            and getattr(self.stats, "record_content", False)
+        )
+
+    def _payload_limit(self) -> int:
+        return max(0, int(getattr(self.stats, "content_max_bytes", 0) or 0))
+
+    def _new_payload_buffer(self) -> _PayloadBuffer | None:
+        if not self._payload_capture_enabled():
+            return None
+        limit = self._payload_limit()
+        return _PayloadBuffer(limit + 1 if limit > 0 else 0)
 
 
     def _upstream_headers(self) -> dict[str, str]:
@@ -93,7 +160,8 @@ class ProxyMixin:
         body: bytes,
         route: str,
         extra_response_headers: dict[str, str] | None = None,
-    ) -> tuple[int, str, UsageMetrics]:
+        json_transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> _ProxyResult:
         scheme, host, port, path = parse_upstream_url(url)
         started = time.time()
         if scheme == "https":
@@ -104,6 +172,7 @@ class ProxyMixin:
             conn = http.client.HTTPConnection(host, port, timeout=300)
         error_type = ""
         tap: UsageTap | None = None
+        buffer = self._new_payload_buffer()
         response_started = False
         try:
             conn.request("POST", path, body=body, headers=headers)
@@ -112,6 +181,70 @@ class ProxyMixin:
             content_type = response.getheader("Content-Type", "")
             tap = UsageTap(route, content_type, started)
             response_started = True
+            if json_transform is not None and status < 400:
+                raw = response.read()
+                conn.close()
+                transformed: bytes | None = None
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    try:
+                        normalized = json_transform(parsed)
+                    except Exception:
+                        LOG.warning(
+                            "response normalization failed", exc_info=True
+                        )
+                    else:
+                        transformed = json.dumps(
+                            normalized, ensure_ascii=False
+                        ).encode("utf-8")
+                out = transformed if transformed is not None else raw
+                upstream_text = (
+                    raw.decode("utf-8", errors="replace")
+                    if buffer is not None
+                    else ""
+                )
+                self.send_response(status)
+                for key, value in response.getheaders():
+                    if key.lower() in (
+                        "transfer-encoding",
+                        "connection",
+                        "content-length",
+                        "content-type",
+                        "server",
+                        "date",
+                        "x-request-id",
+                    ):
+                        continue
+                    self.send_header(key, value)
+                self.send_header(
+                    "Content-Type", "application/json; charset=utf-8"
+                )
+                self.send_header("Content-Length", str(len(out)))
+                for key, value in (extra_response_headers or {}).items():
+                    self.send_header(key, value)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    self.wfile.write(out)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    error_type = "client_disconnect"
+                tap.feed(out)
+                if buffer is not None:
+                    buffer.feed(out)
+                metrics = tap.finish()
+                return _ProxyResult(
+                    status,
+                    error_type,
+                    metrics,
+                    upstream_response_body=upstream_text,
+                    response_body=(
+                        buffer.text() if buffer is not None else ""
+                    ),
+                )
             self.send_response(status)
             for key, value in response.getheaders():
                 if key.lower() in (
@@ -150,14 +283,21 @@ class ProxyMixin:
                             client_open = False
                             error_type = "client_disconnect"
                     tap.feed(chunk)
+                    if buffer is not None:
+                        buffer.feed(chunk)
             finally:
                 conn.close()
             if status >= 400 and not error_type:
                 error_type = f"http_{status}"
             metrics = tap.finish()
-            return status, error_type, metrics
+            return _ProxyResult(
+                status,
+                error_type,
+                metrics,
+                response_body=buffer.text() if buffer is not None else "",
+            )
         except (BrokenPipeError, ConnectionResetError):
-            return 499, "client_disconnect", UsageMetrics()
+            return _ProxyResult(499, "client_disconnect", UsageMetrics())
         except Exception as exc:
             try:
                 conn.close()
@@ -175,7 +315,12 @@ class ProxyMixin:
                     )
                 except Exception:
                     pass
-            return 502, "upstream_error", UsageMetrics()
+            return _ProxyResult(
+                502,
+                "upstream_error",
+                UsageMetrics(),
+                response_body=str(exc),
+            )
 
     def _proxy_responses_via_chat_completions(
         self,
@@ -185,7 +330,7 @@ class ProxyMixin:
         display_model: str,
         extra_response_headers: dict[str, str] | None = None,
         adapter_config: dict[str, Any] | None = None,
-    ) -> tuple[int, str, UsageMetrics]:
+    ) -> _ProxyResult:
         profile = provider.reasoning_profile_for(
             (adapter_config or {}).get("profile")
         )
@@ -205,7 +350,12 @@ class ProxyMixin:
                 error_type="invalid_request_error",
                 code="unsupported_feature",
             )
-            return 400, "unsupported_feature", UsageMetrics()
+            return _ProxyResult(
+                400,
+                "unsupported_feature",
+                UsageMetrics(),
+                response_body=str(exc),
+            )
         custom_names = {
             binding.name
             for binding in tool_bindings.values()
@@ -220,6 +370,11 @@ class ProxyMixin:
             )
         )
         body = json.dumps(chat_payload, ensure_ascii=False).encode("utf-8")
+        upstream_text = (
+            body.decode("utf-8", errors="replace")
+            if self._payload_capture_enabled()
+            else ""
+        )
         started = time.time()
         if scheme == "https":
             conn: http.client.HTTPConnection = (
@@ -247,7 +402,13 @@ class ProxyMixin:
                 self.end_headers()
                 self.wfile.write(raw)
                 conn.close()
-                return status, f"http_{status}", UsageMetrics()
+                return _ProxyResult(
+                    status,
+                    f"http_{status}",
+                    UsageMetrics(),
+                    upstream_request_body=upstream_text,
+                    response_body=raw.decode("utf-8", errors="replace"),
+                )
 
             if chat_payload["stream"]:
                 response_started = True
@@ -261,6 +422,8 @@ class ProxyMixin:
                 self.send_header("Connection", "close")
                 self.end_headers()
                 tap = UsageTap("/v1/responses", "text/event-stream", started)
+                buffer = self._new_payload_buffer()
+                upstream_buffer = self._new_payload_buffer()
                 error_type = ""
                 client_open = True
 
@@ -274,10 +437,12 @@ class ProxyMixin:
                             client_open = False
                             error_type = "client_disconnect"
                     tap.feed(data)
+                    if buffer is not None:
+                        buffer.feed(data)
 
                 try:
                     outcome = stream_chat_completions_as_responses(
-                        response,
+                        _CaptureReader(response, upstream_buffer),
                         display_model,
                         emit,
                         custom_tool_names=custom_names,
@@ -291,10 +456,26 @@ class ProxyMixin:
                     error_type = "upstream_disconnect"
                 finally:
                     conn.close()
-                return 200, error_type, tap.finish()
+                return _ProxyResult(
+                    200,
+                    error_type,
+                    tap.finish(),
+                    upstream_request_body=upstream_text,
+                    upstream_response_body=(
+                        upstream_buffer.text()
+                        if upstream_buffer is not None
+                        else ""
+                    ),
+                    response_body=buffer.text() if buffer is not None else "",
+                )
 
             raw = response.read()
             conn.close()
+            upstream_raw_text = (
+                raw.decode("utf-8", errors="replace")
+                if self._payload_capture_enabled()
+                else ""
+            )
             try:
                 chat_json = json.loads(raw.decode("utf-8"))
             except Exception:
@@ -308,7 +489,14 @@ class ProxyMixin:
                     },
                     extra_headers=extra_response_headers,
                 )
-                return 502, "upstream_invalid_json", UsageMetrics()
+                return _ProxyResult(
+                    502,
+                    "upstream_invalid_json",
+                    UsageMetrics(),
+                    upstream_request_body=upstream_text,
+                    upstream_response_body=upstream_raw_text,
+                    response_body="invalid JSON from upstream chat endpoint",
+                )
 
             responses_json = chat_completions_to_responses_json(
                 chat_json,
@@ -332,7 +520,14 @@ class ProxyMixin:
             self.wfile.write(body_bytes)
             tap = UsageTap("/v1/responses", "application/json", started)
             tap.feed(body_bytes)
-            return 200, "", tap.finish()
+            return _ProxyResult(
+                200,
+                "",
+                tap.finish(),
+                upstream_request_body=upstream_text,
+                upstream_response_body=upstream_raw_text,
+                response_body=body_bytes.decode("utf-8", errors="replace"),
+            )
         except Exception as exc:
             try:
                 conn.close()
@@ -350,7 +545,13 @@ class ProxyMixin:
                     )
                 except Exception:
                     pass
-            return 502, "upstream_error", UsageMetrics()
+            return _ProxyResult(
+                502,
+                "upstream_error",
+                UsageMetrics(),
+                upstream_request_body=upstream_text,
+                response_body=str(exc),
+            )
 
     def _proxy_responses_to_anthropic_messages(
         self,
@@ -360,7 +561,7 @@ class ProxyMixin:
         display_model: str,
         extra_response_headers: dict[str, str] | None = None,
         adapter_config: dict[str, Any] | None = None,
-    ) -> tuple[int, str, UsageMetrics]:
+    ) -> _ProxyResult:
         profile = provider.reasoning_profile_for(
             (adapter_config or {}).get("profile")
         )
@@ -383,7 +584,12 @@ class ProxyMixin:
                 error_type="invalid_request_error",
                 code="unsupported_feature",
             )
-            return 400, "unsupported_feature", UsageMetrics()
+            return _ProxyResult(
+                400,
+                "unsupported_feature",
+                UsageMetrics(),
+                response_body=str(exc),
+            )
         custom_names = {
             binding.name
             for binding in tool_bindings.values()
@@ -397,6 +603,11 @@ class ProxyMixin:
             self._provider_auth_headers(provider, "/v1/messages", "messages")
         )
         body = json.dumps(messages_payload, ensure_ascii=False).encode("utf-8")
+        upstream_text = (
+            body.decode("utf-8", errors="replace")
+            if self._payload_capture_enabled()
+            else ""
+        )
         started = time.time()
         if scheme == "https":
             conn: http.client.HTTPConnection = (
@@ -424,7 +635,13 @@ class ProxyMixin:
                 self.end_headers()
                 self.wfile.write(raw)
                 conn.close()
-                return status, f"http_{status}", UsageMetrics()
+                return _ProxyResult(
+                    status,
+                    f"http_{status}",
+                    UsageMetrics(),
+                    upstream_request_body=upstream_text,
+                    response_body=raw.decode("utf-8", errors="replace"),
+                )
 
             if messages_payload["stream"]:
                 response_started = True
@@ -438,6 +655,8 @@ class ProxyMixin:
                 self.send_header("Connection", "close")
                 self.end_headers()
                 tap = UsageTap("/v1/responses", "text/event-stream", started)
+                buffer = self._new_payload_buffer()
+                upstream_buffer = self._new_payload_buffer()
                 error_type = ""
                 client_open = True
 
@@ -451,10 +670,12 @@ class ProxyMixin:
                             client_open = False
                             error_type = "client_disconnect"
                     tap.feed(data)
+                    if buffer is not None:
+                        buffer.feed(data)
 
                 try:
                     outcome = stream_anthropic_messages_as_responses(
-                        response,
+                        _CaptureReader(response, upstream_buffer),
                         display_model,
                         emit,
                         custom_tool_names=custom_names,
@@ -468,10 +689,26 @@ class ProxyMixin:
                     error_type = "upstream_disconnect"
                 finally:
                     conn.close()
-                return 200, error_type, tap.finish()
+                return _ProxyResult(
+                    200,
+                    error_type,
+                    tap.finish(),
+                    upstream_request_body=upstream_text,
+                    upstream_response_body=(
+                        upstream_buffer.text()
+                        if upstream_buffer is not None
+                        else ""
+                    ),
+                    response_body=buffer.text() if buffer is not None else "",
+                )
 
             raw = response.read()
             conn.close()
+            upstream_raw_text = (
+                raw.decode("utf-8", errors="replace")
+                if self._payload_capture_enabled()
+                else ""
+            )
             try:
                 messages_json = json.loads(raw.decode("utf-8"))
             except Exception:
@@ -485,7 +722,14 @@ class ProxyMixin:
                     },
                     extra_headers=extra_response_headers,
                 )
-                return 502, "upstream_invalid_json", UsageMetrics()
+                return _ProxyResult(
+                    502,
+                    "upstream_invalid_json",
+                    UsageMetrics(),
+                    upstream_request_body=upstream_text,
+                    upstream_response_body=upstream_raw_text,
+                    response_body="invalid JSON from upstream messages endpoint",
+                )
 
             responses_json = anthropic_messages_to_responses_json(
                 messages_json,
@@ -509,7 +753,14 @@ class ProxyMixin:
             self.wfile.write(body_bytes)
             tap = UsageTap("/v1/responses", "application/json", started)
             tap.feed(body_bytes)
-            return 200, "", tap.finish()
+            return _ProxyResult(
+                200,
+                "",
+                tap.finish(),
+                upstream_request_body=upstream_text,
+                upstream_response_body=upstream_raw_text,
+                response_body=body_bytes.decode("utf-8", errors="replace"),
+            )
         except Exception as exc:
             try:
                 conn.close()
@@ -527,7 +778,13 @@ class ProxyMixin:
                     )
                 except Exception:
                     pass
-            return 502, "upstream_error", UsageMetrics()
+            return _ProxyResult(
+                502,
+                "upstream_error",
+                UsageMetrics(),
+                upstream_request_body=upstream_text,
+                response_body=str(exc),
+            )
 
     def _quota_headers(
         self, quota: QuotaEvaluation
@@ -589,6 +846,8 @@ class ProxyMixin:
         started: float,
         token_label: str = "legacy",
         request_id: str = "",
+        request_body: str = "",
+        reasoning_effort: str = "",
     ) -> None:
         message = f"Usage quota exceeded: {quota.summary_message()}".strip()
         if route == "/v1/messages":
@@ -607,6 +866,11 @@ class ProxyMixin:
         headers = self._quota_headers(quota)
         headers["Retry-After"] = "60"
         self._send_json(429, payload, extra_headers=headers)
+        response_body = (
+            json.dumps(payload, ensure_ascii=False)
+            if self._payload_capture_enabled()
+            else ""
+        )
         self.stats.record(
             provider=decision.provider.id,
             canonical_model=decision.canonical_model,
@@ -621,6 +885,9 @@ class ProxyMixin:
             token_label=token_label,
             ts=started,
             request_id=request_id,
+            reasoning_effort=reasoning_effort,
+            request_body=request_body,
+            response_body=response_body,
         )
 
     def _record_usage(
@@ -635,6 +902,11 @@ class ProxyMixin:
         quota: QuotaEvaluation | None = None,
         token_label: str = "legacy",
         request_id: str = "",
+        reasoning_effort: str = "",
+        request_body: str = "",
+        upstream_request_body: str = "",
+        upstream_response_body: str = "",
+        response_body: str = "",
     ) -> None:
         quota_status = quota.status if quota is not None else "ok"
         quota_rule = quota.primary_rule_id() if quota is not None else ""
@@ -657,6 +929,11 @@ class ProxyMixin:
             token_label=token_label,
             ts=started,
             request_id=request_id,
+            reasoning_effort=reasoning_effort,
+            request_body=request_body,
+            upstream_request_body=upstream_request_body,
+            upstream_response_body=upstream_response_body,
+            response_body=response_body,
         )
         if isinstance(recorded, dict):
             recorded_cost = float(recorded.get("cost") or 0.0)
@@ -695,7 +972,7 @@ class ProxyMixin:
         route: str,
         payload: dict[str, Any],
         extra_response_headers: dict[str, str] | None = None,
-    ) -> tuple[int, str, UsageMetrics]:
+    ) -> _ProxyResult:
         provider = decision.provider
         forwarded = dict(payload)
         forwarded["model"] = decision.upstream_model
@@ -708,14 +985,35 @@ class ProxyMixin:
         if route == "/v1/messages":
             headers.setdefault("anthropic-version", "2023-06-01")
         body = json.dumps(forwarded, ensure_ascii=False).encode("utf-8")
+        upstream_text = (
+            body.decode("utf-8", errors="replace")
+            if self._payload_capture_enabled()
+            else ""
+        )
         url = provider.endpoint_url(route)
         if not url:
             raise ValueError(
                 f"provider {provider.id} has no endpoint for {route}"
             )
-        return self._relay(
-            url, headers, body, route, extra_response_headers
+        transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+        if (
+            route == "/v1/responses"
+            and decision.upstream_protocol == "responses"
+            and not payload.get("stream")
+        ):
+            transform = lambda data: normalize_responses_payload(
+                data, decision.canonical_model
+            )
+        result = self._relay(
+            url,
+            headers,
+            body,
+            route,
+            extra_response_headers,
+            json_transform=transform,
         )
+        result.upstream_request_body = upstream_text
+        return result
 
     def _handle_proxy_route(
         self,
@@ -727,6 +1025,13 @@ class ProxyMixin:
     ) -> None:
         started = time.time()
         request_id = self._ensure_request_id()
+        capture = self._payload_capture_enabled()
+        request_body = (
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            if capture
+            else ""
+        )
+        reasoning_effort = extract_reasoning_effort(payload)
         decision = self.config.route_model(payload.get("model"), kind)
         if decision is None:
             self._send_protocol_error(
@@ -764,6 +1069,9 @@ class ProxyMixin:
                 started,
                 token_label=token_label,
                 request_id=request_id,
+                reasoning_effort=reasoning_effort,
+                request_body=request_body,
+                response_body=message,
             )
             return
         (
@@ -788,6 +1096,8 @@ class ProxyMixin:
                 started,
                 token_label,
                 request_id,
+                request_body=request_body,
+                reasoning_effort=reasoning_effort,
             )
             return
         self._log_quota_warning(decision, quota)
@@ -799,33 +1109,29 @@ class ProxyMixin:
             and provider.kind == "http"
             and decision.adapter == "responses_via_chat_v1"
         ):
-            status, error_type, metrics = (
-                self._proxy_responses_via_chat_completions(
-                    provider,
-                    payload,
-                    decision.upstream_model,
-                    decision.canonical_model,
-                    extra_headers,
-                    adapter_config=decision.adapter_config,
-                )
+            result = self._proxy_responses_via_chat_completions(
+                provider,
+                payload,
+                decision.upstream_model,
+                decision.canonical_model,
+                extra_headers,
+                adapter_config=decision.adapter_config,
             )
         elif (
             route == "/v1/responses"
             and provider.kind == "http"
             and decision.adapter == "responses_to_anthropic_messages_v1"
         ):
-            status, error_type, metrics = (
-                self._proxy_responses_to_anthropic_messages(
-                    provider,
-                    payload,
-                    decision.upstream_model,
-                    decision.canonical_model,
-                    extra_headers,
-                    adapter_config=decision.adapter_config,
-                )
+            result = self._proxy_responses_to_anthropic_messages(
+                provider,
+                payload,
+                decision.upstream_model,
+                decision.canonical_model,
+                extra_headers,
+                adapter_config=decision.adapter_config,
             )
         else:
-            status, error_type, metrics = self._proxy_provider(
+            result = self._proxy_provider(
                 decision, route, payload, extra_headers
             )
 
@@ -833,11 +1139,16 @@ class ProxyMixin:
             decision,
             route,
             client,
-            status,
-            error_type,
-            metrics,
+            result.status,
+            result.error_type,
+            result.metrics,
             started,
             quota,
             token_label,
             request_id,
+            reasoning_effort=reasoning_effort,
+            request_body=request_body,
+            upstream_request_body=result.upstream_request_body,
+            upstream_response_body=result.upstream_response_body,
+            response_body=result.response_body,
         )

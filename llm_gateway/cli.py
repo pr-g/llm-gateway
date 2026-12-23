@@ -107,6 +107,12 @@ def main() -> int:
                         "enabled": config.stats_enabled,
                         "db_path": config.stats_db_path,
                         "retention_days": config.stats_retention_days,
+                        "records": {
+                            "enabled": config.stats_record_content,
+                            "retention_days": config.stats_content_retention_days,
+                            "max_bytes": config.stats_content_max_bytes,
+                            "max_rows": config.stats_content_max_rows,
+                        },
                     },
                     "logging": {
                         "file": config.log_path,
@@ -153,6 +159,11 @@ def main() -> int:
         pricing=config.pricing,
         quota_rules=config.quota_rules,
         enabled=config.stats_enabled,
+        record_content=config.stats_record_content,
+        content_retention_days=config.stats_content_retention_days,
+        content_max_bytes=config.stats_content_max_bytes,
+        content_max_rows=config.stats_content_max_rows,
+        content_max_total_bytes=config.stats_content_max_total_bytes,
     )
     if args.prune_stats:
         deleted = stats.prune_now()

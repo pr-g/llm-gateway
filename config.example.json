@@ -63,6 +63,13 @@
     "enabled": true,
     "db_path": "~/.local/state/llm-gateway/usage.db",
     "retention_days": 180,
+    "records": {
+      "enabled": true,
+      "retention_days": 30,
+      "max_bytes": 2097152,
+      "max_rows": 2000,
+      "max_total_bytes": 5368709120
+    },
     "pricing": {
       "currency": "CNY",
       "exchange_rates": {

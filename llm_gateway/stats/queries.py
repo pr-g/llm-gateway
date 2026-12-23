@@ -10,6 +10,7 @@ from typing import Any
 
 from ..pricing import round_cost
 from .metrics import local_day_month
+from .payloads import decode_payload
 from .quota import PeriodLimit, _BucketCounter
 
 
@@ -630,6 +631,12 @@ class StatsQueryMixin:
                 "db_bytes": 0,
                 "wal_bytes": 0,
                 "total_bytes": 0,
+                "records_enabled": self.record_content,
+                "records_retention_days": self.content_retention_days,
+                "records_rows": 0,
+                "records_bytes": 0,
+                "records_max_bytes": self.content_max_bytes,
+                "records_max_rows": self.content_max_rows,
             }
 
         conn = self._connect()
@@ -648,6 +655,18 @@ class StatsQueryMixin:
             free_pages = int(
                 conn.execute("PRAGMA freelist_count").fetchone()[0] or 0
             )
+            record_row = conn.execute(
+                """
+                SELECT COUNT(*) AS rows,
+                       COALESCE(SUM(
+                           COALESCE(LENGTH(request_body), 0) +
+                           COALESCE(LENGTH(upstream_request_body), 0) +
+                           COALESCE(LENGTH(upstream_response_body), 0) +
+                           COALESCE(LENGTH(response_body), 0)
+                       ), 0) AS bytes
+                FROM request_records
+                """
+            ).fetchone()
         finally:
             conn.close()
 
@@ -671,6 +690,13 @@ class StatsQueryMixin:
             "total_bytes": int(db_bytes + wal_bytes),
             "incremental_auto_vacuum": auto_vacuum == 2,
             "free_pages": free_pages,
+            "records_enabled": self.record_content,
+            "records_retention_days": self.content_retention_days,
+            "records_rows": int(record_row["rows"] or 0),
+            "records_bytes": int(record_row["bytes"] or 0),
+            "records_max_bytes": self.content_max_bytes,
+            "records_max_rows": self.content_max_rows,
+            "records_max_total_bytes": self.content_max_total_bytes,
         }
 
     def _build_buckets(
@@ -1207,10 +1233,15 @@ class StatsQueryMixin:
                 SELECT
                     id, request_id, ts, day, month, provider, model, upstream_model,
                     route, upstream_protocol, adapter, client, token_label,
-                    status, ok, outcome, usage_reported, error_type, duration_ms, ttft_ms,
+                    status, ok, outcome, usage_reported, error_type,
+                    reasoning_effort, duration_ms, ttft_ms,
                     input_tokens, cache_read_tokens, cache_write_tokens,
                     output_tokens, reasoning_tokens, total_tokens,
-                    cost, currency, quota_status, quota_rule
+                    cost, currency, quota_status, quota_rule,
+                    EXISTS(
+                        SELECT 1 FROM request_records
+                        WHERE request_records.event_id = usage_events.id
+                    ) AS has_record
                 FROM usage_events
                 WHERE {' AND '.join(clauses)}
                 ORDER BY ts DESC, id DESC
@@ -1227,6 +1258,129 @@ class StatsQueryMixin:
             "limit": capped,
             "offset": offset,
             "has_more": offset + len(rows) < total,
+        }
+
+    def query_request_detail(
+        self,
+        event_id: int = 0,
+        request_id: str = "",
+    ) -> dict[str, Any] | None:
+        if not self.enabled:
+            return None
+        self.flush(timeout=1.0)
+        conn = self._connect()
+        try:
+            if event_id > 0:
+                event_row = conn.execute(
+                    """
+                    SELECT id, request_id, ts, day, month, provider, model,
+                           upstream_model, route, upstream_protocol, adapter,
+                           client, token_label, status, ok, outcome,
+                           usage_reported, error_type, reasoning_effort,
+                           duration_ms, ttft_ms, input_tokens,
+                           uncached_input_tokens, cache_read_tokens,
+                           cache_write_tokens, output_tokens,
+                           reasoning_tokens, total_tokens, cost, currency,
+                           quota_status, quota_rule
+                    FROM usage_events WHERE id = ?
+                    """,
+                    (int(event_id),),
+                ).fetchone()
+            elif request_id.strip():
+                event_row = conn.execute(
+                    """
+                    SELECT id, request_id, ts, day, month, provider, model,
+                           upstream_model, route, upstream_protocol, adapter,
+                           client, token_label, status, ok, outcome,
+                           usage_reported, error_type, reasoning_effort,
+                           duration_ms, ttft_ms, input_tokens,
+                           uncached_input_tokens, cache_read_tokens,
+                           cache_write_tokens, output_tokens,
+                           reasoning_tokens, total_tokens, cost, currency,
+                           quota_status, quota_rule
+                    FROM usage_events
+                    WHERE request_id = ?
+                    ORDER BY ts DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (request_id.strip(),),
+                ).fetchone()
+            else:
+                return None
+            if event_row is None:
+                return None
+            record_row = conn.execute(
+                """
+                SELECT request_body, request_size, request_truncated,
+                       upstream_request_body, upstream_request_size,
+                       upstream_request_truncated,
+                       upstream_response_body, upstream_response_size,
+                       upstream_response_truncated,
+                       response_body, response_size, response_truncated,
+                       encoding
+                FROM request_records WHERE event_id = ?
+                """,
+                (int(event_row["id"]),),
+            ).fetchone()
+        finally:
+            conn.close()
+
+        event = dict(event_row)
+        if record_row is None:
+            record = {
+                "available": False,
+                "request_body": "",
+                "request_size": 0,
+                "request_truncated": False,
+                "upstream_request_body": "",
+                "upstream_request_size": 0,
+                "upstream_request_truncated": False,
+                "upstream_response_body": "",
+                "upstream_response_size": 0,
+                "upstream_response_truncated": False,
+                "response_body": "",
+                "response_size": 0,
+                "response_truncated": False,
+                "encoding": "",
+            }
+        else:
+            encoding = str(record_row["encoding"] or "zlib")
+            record = {
+                "available": True,
+                "request_body": decode_payload(
+                    record_row["request_body"], encoding
+                ),
+                "request_size": int(record_row["request_size"] or 0),
+                "request_truncated": bool(record_row["request_truncated"]),
+                "upstream_request_body": decode_payload(
+                    record_row["upstream_request_body"], encoding
+                ),
+                "upstream_request_size": int(
+                    record_row["upstream_request_size"] or 0
+                ),
+                "upstream_request_truncated": bool(
+                    record_row["upstream_request_truncated"]
+                ),
+                "upstream_response_body": decode_payload(
+                    record_row["upstream_response_body"], encoding
+                ),
+                "upstream_response_size": int(
+                    record_row["upstream_response_size"] or 0
+                ),
+                "upstream_response_truncated": bool(
+                    record_row["upstream_response_truncated"]
+                ),
+                "response_body": decode_payload(
+                    record_row["response_body"], encoding
+                ),
+                "response_size": int(record_row["response_size"] or 0),
+                "response_truncated": bool(record_row["response_truncated"]),
+                "encoding": encoding,
+            }
+        return {
+            "event": event,
+            "record": record,
+            "records_enabled": self.record_content,
         }
 
     def query_quotas(self) -> dict[str, Any]:

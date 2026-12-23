@@ -73,9 +73,12 @@ llm-gateway-service         服务控制与运维命令
   DeepSeek 推理字段映射。`responses_to_anthropic_messages_v1` 可将 Responses 请求转换为
   Anthropic Messages，支持流式、工具、thinking 与 usage。
 - **模型元数据以上游为准**：模型集合、上下文窗口、模态、最大输出和推理档位来自上游
-  `catalog_url` 或 `/v1/models` 并本地缓存；静态 `models` 仅作兜底。
-- **用量与费用统计**：记录 Provider、模型、路由、客户端、用户标签、Request ID、状态码、
-  耗时、TTFT、协议结果、Token 构成与估算费用，不保存 Prompt 和回复原文。
+  `catalog_url` 或 `/v1/models` 并本地缓存；静态 `models` 仅作兜底。对外 `GET /v1/models`
+  同时返回 `context_window`、`max_output_tokens`、输入/输出模态、`supported_reasoning_levels`、
+  `default_reasoning_level` 与 `native_protocols`。
+- **用量与费用统计**：记录 Provider、模型、路由、客户端、用户标签、Request ID、思考档位、状态码、
+  耗时、TTFT、协议结果、Token 构成与估算费用；默认把每条请求的输入、转换后上游请求和响应正文
+  zlib 压缩保存在本地 SQLite，支持定期清理与条数上限。
 - **本地看板与管理页**：用量 KPI、配额进度、趋势、模型占比、每日明细、最近调用、模型
   目录、Provider 状态与 API Key 自助申请、历史和撤销。
 - **配额控制**：支持全局、Provider、模型维度的日/月限额，可按 Tokens、请求数或费用
@@ -237,6 +240,14 @@ python3 gateway.py --config ~/.config/llm-gateway/config.json --check
 }
 ```
 
+`reasoning_profile` 只负责把客户端请求里的档位映射成上游协议格式，并不会对外声明可用档位。
+VS Code Custom Endpoint 只有在 `chatLanguageModels.json` 中显式写入 `thinking` 与
+`supportsReasoningEffort`（协议不同时还要写 `reasoningEffortFormat`）才会显示思考级别选择器。
+管理页示例会从模型目录读取档位并写入默认模型的这些字段；目录档位来自上游元数据、目录默认值和
+Provider 的 `model_defaults`。对于 DeepSeek、Hermes 或其他 OpenAI 兼容模型，如档位缺失或
+不准确，请配置 `model_defaults.reasoning_levels` / `default_reasoning_level`，执行
+`llm-gateway-service sync-models` 后重新复制示例或读取 `/v1/models`。
+
 各家不同的 Token 上限字段由按 Provider 隔离的元数据适配器归一化为
 `context_window` / `max_context_window` 与 `max_output_tokens`。每个适配器只读取对应厂商
 自己的字段（例如 Anthropic 的 `max_input_tokens` / `max_tokens`、Gemini 的
@@ -335,15 +346,46 @@ Profile 本身可配置：内置 `generic` 与 `deepseek` 预设可直接按名�
 ### 存储与日志
 
 - 统计库位于 `~/.local/state/llm-gateway/usage.db`（SQLite WAL），默认保留 180 天。
-- 只存储请求元数据与 Token/费用，不存储 Prompt、回复原文、明文 API Key 或密钥。
+- 请求元数据与正文分表存储：元数据在 `usage_events`，正文在 `request_records`，通过
+  `event_id` 关联。正文包括客户端请求、转换后发往上游的请求、上游原始响应（经适配器或
+  归一化转换时记录；原生透传时与响应正文一致）以及返回客户端的响应（流式响应保存 SSE），
+  写入前按单条 `max_bytes` 截断并用 zlib 压缩；不保存明文 API Key 或上游密钥。
+- `stats.records` 控制正文记录与清理策略：
+
+```json
+{
+  "stats": {
+    "records": {
+      "enabled": true,
+      "retention_days": 30,
+      "max_bytes": 2097152,
+      "max_rows": 2000,
+      "max_total_bytes": 5368709120
+    }
+  }
+}
+```
+
+`enabled: false` 时只保留元数据与 Token/费用；`max_bytes` 是单条正文上限（`0` 表示不截断），
+`max_rows` 是正文表总条数上限（`0` 表示不限），`max_total_bytes` 是正文压缩后总容量上限
+（默认 5GB，`0` 表示不限）。超过保留期或任一上限的正文会在启动、定时清理和
+`llm-gateway-service prune-stats` 时删除，写入导致总容量超限时也会立即按最旧记录开始淘汰；
+元数据仍按 `stats.retention_days` 保留。
 - 日志由进程内轮转（默认 `10 MB` × `5`），查询串中的 `token` 会自动脱敏。
-- `GET /api/stats/storage` 与看板页脚显示行数、保留窗口和磁盘占用。
+- `GET /api/stats/storage` 与看板页脚显示元数据/正文行数、保留窗口和磁盘占用；
+  `GET /api/stats/request?id=<event_id>` 或 `?request_id=<request_id>` 返回单条事件与解码后的正文。
+- 正文可能包含 Prompt 与回复原文。看板与统计接口沿用现有 GET 访问策略（监听地址与
+  `access.allowed_ips`）；把看板开放给多人网络时，请限制可访问来源或关闭 `stats.records`。
 
 ## 看板与管理页
 
 打开 `http://127.0.0.1:8787/dashboard`，或执行 `llm-gateway-service ui`。看板包含 KPI
 环比、月度配额概览、月末预测、Tokens/费用趋势、耗时/TTFT/成功率/缓存命中趋势、每日明细、
-模型占比和分页最近调用；每 60 秒自动刷新，并支持浅色/深色主题。
+模型占比和分页最近调用；统计区每 60 秒自动刷新，最近调用只在展开、翻页、筛选或手动刷新时
+更新，并支持浅色/深色主题。最近调用展开后至少显示 10 条，会显示思考档位，
+点击任意一行可查看该次请求的元数据，正文默认展示“客户端请求 + 返回客户端响应”，并可切换到
+“上游转换”查看转换后的上游请求和上游原始响应（JSON 自动格式化、支持复制，并提示截断或
+已清理状态）。
 
 管理页：
 
@@ -362,6 +404,7 @@ Profile 本身可配置：内置 `generic` 与 `deepseek` 预设可直接按名�
 | `GET /api/stats/models` | `range` 或 `from`/`to`；筛选条件 |
 | `GET /api/stats/daily` | `range` 或 `from`/`to`；筛选条件 |
 | `GET /api/stats/recent` | `limit`、`offset`、日期、`result`、`request_id` |
+| `GET /api/stats/request` | `id`（事件 ID）或 `request_id`；返回元数据与正文详情 |
 | `GET /api/stats/quotas` | 配额规则、当前用量、告警与预测 |
 | `GET /api/stats/storage` | 行数、保留窗口与磁盘占用 |
 
@@ -419,9 +462,15 @@ VS Code（Custom Endpoint）：
 1. 在 `/admin/api-keys` 为对方单独签发 Key；不要把同一个 Key 发给多人。
 2. 在 VS Code 命令面板执行 `Chat: Manage Language Models`，选择 `Add Models` →
    `Custom Endpoint`，填入刚签发的 Key，API 类型优先选 `Responses`。
-3. 将模型 `url` 填为完整接口路径，并在 `chatLanguageModels.json` 中设置
-   `statefulResponses: false`；页面会按当前服务地址、默认模型和能力生成可复制模板。
+3. 将模型 `url` 填为完整接口路径；页面会按当前服务地址为默认模型生成可复制示例，
+   支持 Responses 时优先使用 Responses，否则回退到 Messages / Chat Completions，
+   并按需写入 `thinking`、`supportsReasoningEffort`、`reasoningEffortFormat` 与
+   `statefulResponses: false`；其他模型按同样格式补充即可。
    若从本机打开页面，先在“对外访问地址”填入对方可访问的网关地址。
+
+如果模型目录里的思考档位缺失或与实际模型不符，请在对应 Provider 配置
+`model_defaults.reasoning_levels` / `default_reasoning_level` 后执行
+`llm-gateway-service sync-models`，再复制示例或读取 `/v1/models`。
 
 通用接入信息：
 
@@ -435,6 +484,11 @@ VS Code（Custom Endpoint）：
 
 Custom Endpoint 的模型 `url` 必须包含 `/v1/responses` 等完整路径，不能只填 Base URL。
 不要把明文 Key 写入可能提交的 `chatLanguageModels.json`。
+
+协议选择建议：VS Code Custom Endpoint / Codex 在模型支持时优先 `Responses`（也可用于
+仅配置了兼容 Adapter 的模型，思考级别、工具调用与流式最完整）；Claude Code 使用
+Anthropic Messages；其他 OpenAI 兼容客户端或仅支持 Chat 的模型使用 Chat Completions。
+管理页会对推荐项打标并给出相同提示；生成示例时会为默认模型自动选择匹配的协议和完整 URL。
 
 ## 运维命令
 
@@ -466,5 +520,8 @@ GitHub Release，附带 `llm-gateway-<version>.tar.gz` 与 `.sha256` 校验文�
   `user_tokens`。
 - 上游密钥放在环境变量或 `~/.config/llm-gateway/env`（`chmod 600`），不要提交到仓库。
 - 不要把网关 API Key 写入可能被提交的客户端配置文件。
-- 统计与日志不包含 Prompt/回复正文、明文 Key 或密钥；访问日志会脱敏含 `token` 的查询串。
+- 统计与日志不包含明文 Key 或密钥；访问日志会脱敏含 `token` 的查询串。
+- 启用 `stats.records` 时，请求/响应正文会 zlib 压缩保存在本机 `usage.db`（权限 `0600`），
+  默认保留 30 天、最多 2000 条且总容量上限 5GB；不需要正文时可将
+  `stats.records.enabled` 设为 `false`。
 - 看板响应带 `Referrer-Policy: no-referrer`。

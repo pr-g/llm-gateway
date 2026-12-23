@@ -299,12 +299,14 @@
             <th data-i18n="recent.user">用户</th>
             <th class="num" data-i18n="recent.status">状态</th>
             <th data-i18n="recent.result">结果</th>
+            <th data-i18n="recent.reasoning">思考档位</th>
             <th class="num" data-i18n="recent.duration">耗时</th>
             <th class="num">TTFT</th>
             <th class="num" data-i18n="recent.input">输入</th>
             <th class="num" data-i18n="recent.output">输出</th>
             <th class="num" data-i18n="recent.cost">费用</th>
             <th data-i18n="recent.quota">配额</th>
+            <th data-i18n="recent.detail">详情</th>
           </tr>
         </thead>
         <tbody id="recentTbody"></tbody>
@@ -320,6 +322,21 @@
   </details>
 
   <div class="footnote" id="footnote"></div>
+</div>
+
+<div class="modal-backdrop" id="detailModal" hidden>
+  <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+    <div class="modal-head">
+      <div class="modal-title">
+        <h2 id="detailTitle" data-i18n="detail.title">请求详情</h2>
+        <div class="meta" id="detailSubtitle"></div>
+      </div>
+      <button class="btn icon-btn" id="detailClose" type="button"
+        aria-label="关闭" data-i18n-aria-label="detail.close"
+        title="关闭" data-i18n-title="detail.close">×</button>
+    </div>
+    <div class="modal-body" id="detailBody"></div>
+  </div>
 </div>
 
 <script src="/vendor/chart.umd.min.js"></script>

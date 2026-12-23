@@ -23,6 +23,9 @@ const state = {
   recentProvider: "",
   recentResult: "",
   recentRequestId: "",
+  detailEventId: "",
+  detailData: null,
+  detailPayloads: {},
   lastDaily: null,
   lastStorage: null,
   lastRecent: null,
@@ -285,7 +288,10 @@ async function fetchRecent() {
 }
 async function loadRecentOnly() {
   try {
+    $("recentMeta").textContent = t("loading");
     renderRecent(await fetchRecent());
+    const scroll = document.querySelector(".table-scroll-recent");
+    if (scroll) scroll.scrollTop = 0;
   } catch (err) {
     $("recentMeta").textContent = t("loadFailed", { message: err.message });
   }
@@ -486,10 +492,11 @@ async function loadPerformance() {
   }
 }
 
-async function loadAll() {
+async function loadAll({ refreshRecent = true } = {}) {
   $("subtitle").textContent = t("loading");
   try {
     const query = rangeQuery();
+    const recentOpen = Boolean($("recentCard") && $("recentCard").open);
     const [summary, quotas, ts, models, daily, storage, recent, perf] = await Promise.all([
       getJSON("/api/stats/summary?" + params(query)),
       getJSON("/api/stats/quotas"),
@@ -502,7 +509,7 @@ async function loadAll() {
       getJSON("/api/stats/models?" + params(query)),
       getJSON("/api/stats/daily?" + params(query)),
       getJSON("/api/stats/storage").catch(() => null),
-      fetchRecent(),
+      refreshRecent && recentOpen ? fetchRecent() : Promise.resolve(null),
       fetchPerformance().catch(() => null),
     ]);
     state.currency = summary.currency || "CNY";
@@ -533,7 +540,7 @@ async function loadAll() {
     state.lastQuotas = quotas;
     state.lastDaily = daily;
     state.lastStorage = storage;
-    state.lastRecent = recent;
+    if (recent) state.lastRecent = recent;
     state.lastUpdated = new Date();
     renderFilters(models);
     renderSummary(summary);
@@ -543,7 +550,7 @@ async function loadAll() {
     renderDaily(daily);
     renderModels(models, summary, ts);
     renderStorage(storage);
-    renderRecent(recent);
+    if (recent) renderRecent(recent);
     renderSubtitle();
   } catch (err) {
     $("subtitle").textContent = t("loadFailed", { message: err.message });
@@ -597,11 +604,23 @@ function renderDaily(daily) {
 function renderStorage(storage) {
   if (!storage || !storage.enabled) return;
   const parts = [
-    t("footnote.storage"),
+    storage.records_enabled ? t("footnote.storage") : t("footnote.metadataOnly"),
     t("footnote.retention", { days: storage.retention_days }),
     t("footnote.rows", { rows: fmtNum(storage.rows) }),
     t("footnote.size", { size: fmtBytes(storage.total_bytes) }),
   ];
+  if (storage.records_enabled) {
+    parts.push(t("footnote.recordsDetail", {
+      rows: fmtNum(storage.records_rows || 0),
+      size: fmtBytes(storage.records_bytes || 0),
+      days: storage.records_retention_days || 0,
+    }));
+    if (storage.records_max_rows) {
+      parts.push(t("footnote.recordsMaxRows", {
+        rows: fmtNum(storage.records_max_rows),
+      }));
+    }
+  }
   $("footnote").textContent = parts.join(" · ");
 }
 
@@ -636,6 +655,7 @@ function renderCachedData() {
     $("footnote").textContent =
       t("footnote.storage") + (currentLang === "zh" ? "。" : ".");
   }
+  if (state.detailData && !$("detailModal").hidden) renderDetail(state.detailData);
   renderSubtitle();
 }
 
@@ -1710,11 +1730,11 @@ function renderRecent(recent) {
   $("recentNext").disabled = page >= totalPages;
   const tbody = $("recentTbody");
   if (!events.length) {
-    tbody.innerHTML = `<tr><td colspan="15" class="empty">${esc(t("recent.empty"))}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="17" class="empty">${esc(t("recent.empty"))}</td></tr>`;
     return;
   }
   tbody.innerHTML = events.map((e) => `
-    <tr>
+    <tr class="recent-row" data-event-id="${esc(e.id)}">
       <td>${esc(fmtTime(e.ts))}</td>
       <td><code class="request-id" title="${esc(e.request_id || "")}">${esc(e.request_id || "-")}</code></td>
       <td title="${esc(e.model)}">${esc(e.model)}</td>
@@ -1724,13 +1744,197 @@ function renderRecent(recent) {
       <td title="${esc(e.token_label || "")}">${esc(tokenLabelText(e.token_label))}</td>
       <td class="num">${esc(e.status)}${e.error_type ? ` <span class="muted">${esc(e.error_type)}</span>` : ""}</td>
       <td>${outcomeBadge(e.outcome)}</td>
+      <td>${esc(e.reasoning_effort || "-")}</td>
       <td class="num">${fmtMs(e.duration_ms)}</td>
       <td class="num">${fmtMs(e.ttft_ms)}</td>
       <td class="num">${fmtNum(e.input_tokens)}</td>
       <td class="num">${fmtNum(e.output_tokens)}</td>
       <td class="num" title="${esc(t("cost.exactTitle", { value: fmtCostExact(e.cost, e.currency) }))}">${esc(fmtCost(e.cost, e.currency))}</td>
       <td>${e.quota_status && e.quota_status !== "ok" ? badge(e.quota_status) : "-"}</td>
+      <td><button class="btn small recent-detail-btn" type="button" data-detail-event="${esc(e.id)}">${esc(t("recent.detail"))}</button></td>
     </tr>`).join("");
+}
+
+const PAYLOAD_DISPLAY_LIMIT = 256 * 1024;
+
+function formatPayloadText(text) {
+  const raw = String(text || "");
+  const trimmed = raw.trim();
+  if (!trimmed || !(trimmed.startsWith("{") || trimmed.startsWith("["))) {
+    return raw;
+  }
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2);
+  } catch (_) {
+    return raw;
+  }
+}
+
+function detailField(labelKey, valueHtml) {
+  return `<div class="detail-item">
+    <div class="detail-label">${esc(t(labelKey))}</div>
+    <div class="detail-value">${valueHtml}</div>
+  </div>`;
+}
+
+function payloadSection(key, titleKey, text, size, truncated) {
+  const raw = String(text || "");
+  const pretty = formatPayloadText(raw);
+  state.detailPayloads[key] = pretty;
+  if (!raw) {
+    return `<section class="payload-block">
+      <div class="payload-head"><div class="payload-title"><h3>${esc(t(titleKey))}</h3></div></div>
+      <div class="payload-empty">${esc(t("detail.emptyPayload"))}</div>
+    </section>`;
+  }
+  const display = pretty.length > PAYLOAD_DISPLAY_LIMIT
+    ? pretty.slice(0, PAYLOAD_DISPLAY_LIMIT)
+    : pretty;
+  const meta = [fmtBytes(Number(size || 0) || raw.length)];
+  if (truncated) meta.push(t("detail.truncated"));
+  if (display.length < pretty.length) {
+    meta.push(t("detail.displayTrimmed", { size: fmtBytes(PAYLOAD_DISPLAY_LIMIT) }));
+  }
+  return `<section class="payload-block">
+    <div class="payload-head">
+      <div class="payload-title">
+        <h3>${esc(t(titleKey))}</h3>
+        <span class="meta">${esc(meta.join(" · "))}</span>
+      </div>
+      <button class="btn small" type="button" data-copy-payload="${esc(key)}">${esc(t("detail.copy"))}</button>
+    </div>
+    <pre class="payload-pre">${esc(display)}</pre>
+  </section>`;
+}
+
+function renderDetail(data) {
+  $("detailTitle").textContent = t("detail.title");
+  if (!data || !data.event) {
+    $("detailSubtitle").textContent = "";
+    $("detailBody").innerHTML = `<div class="empty">${esc(t("detail.notFound"))}</div>`;
+    return;
+  }
+  const event = data.event;
+  const record = data.record;
+  $("detailSubtitle").textContent =
+    `${event.model || "-"} · ${event.request_id || "-"} · ${fmtTime(event.ts)}`;
+
+  const metaFields = [
+    detailField("detail.requestId", `<code class="request-id">${esc(event.request_id || "-")}</code>`),
+    detailField("detail.provider", esc(event.provider || "-")),
+    detailField("recent.model", esc(event.model || "-")),
+    detailField("detail.upstreamModel", esc(event.upstream_model || "-")),
+    detailField("recent.route", esc(event.route || "-")),
+    detailField("recent.upstreamProtocol", `${esc(event.upstream_protocol || "-")}${event.adapter ? ` · ${esc(adapterLabel(event.adapter))}` : ""}`),
+    detailField("recent.client", esc(event.client || "-")),
+    detailField("recent.user", esc(tokenLabelText(event.token_label))),
+    detailField("recent.status", esc(event.status)),
+    detailField("recent.result", outcomeBadge(event.outcome)),
+    detailField("recent.reasoning", esc(event.reasoning_effort || "-")),
+    detailField("detail.error", event.error_type ? `<span class="badge blocked">${esc(event.error_type)}</span>` : esc(t("detail.none"))),
+    detailField("recent.quota", event.quota_status && event.quota_status !== "ok" ? badge(event.quota_status) : "-"),
+    detailField("recent.cost", esc(fmtCost(event.cost, event.currency))),
+  ];
+  const tokenFields = [
+    detailField("recent.duration", esc(fmtMs(event.duration_ms))),
+    detailField("detail.ttft", esc(fmtMs(event.ttft_ms))),
+    detailField("recent.input", esc(fmtNum(event.input_tokens))),
+    detailField("detail.cacheRead", esc(fmtNum(event.cache_read_tokens))),
+    detailField("detail.cacheWrite", esc(fmtNum(event.cache_write_tokens))),
+    detailField("recent.output", esc(fmtNum(event.output_tokens))),
+    detailField("detail.reasoningTokens", esc(fmtNum(event.reasoning_tokens))),
+    detailField("detail.totalTokens", esc(fmtNum(event.total_tokens))),
+  ];
+
+  state.detailPayloads = {};
+  let contentHtml;
+  if (!record || !record.available) {
+    const notice = data.records_enabled === false
+      ? t("detail.recordsDisabled")
+      : t("detail.notRecorded");
+    contentHtml = `<div class="detail-notice">${esc(notice)}</div>`;
+  } else {
+    const clientPanel = [
+      payloadSection("request", "detail.requestBody", record.request_body, record.request_size, record.request_truncated),
+      payloadSection("response", "detail.responseBody", record.response_body, record.response_size, record.response_truncated),
+    ].join("");
+    const upstreamPanel = [
+      payloadSection("upstream", "detail.upstreamRequestBody", record.upstream_request_body, record.upstream_request_size, record.upstream_request_truncated),
+      payloadSection("upstream_response", "detail.upstreamResponseBody", record.upstream_response_body, record.upstream_response_size, record.upstream_response_truncated),
+      record.upstream_response_body ? "" : `<div class="payload-note">${esc(t("detail.upstreamResponseNote"))}</div>`,
+    ].join("");
+    contentHtml = `
+      <div class="payload-tabs" role="tablist">
+        <button class="payload-tab active" type="button" role="tab" aria-selected="true" data-payload-tab="client">${esc(t("detail.tabClient"))}</button>
+        <button class="payload-tab" type="button" role="tab" aria-selected="false" data-payload-tab="upstream">${esc(t("detail.tabUpstream"))}</button>
+      </div>
+      <div class="payload-panel" data-payload-panel="client">${clientPanel}</div>
+      <div class="payload-panel" data-payload-panel="upstream" hidden>${upstreamPanel}</div>`;
+  }
+
+  $("detailBody").innerHTML = `
+    <section class="detail-section">
+      <h3>${esc(t("detail.sectionMeta"))}</h3>
+      <div class="detail-grid">${metaFields.join("")}</div>
+    </section>
+    <section class="detail-section">
+      <h3>${esc(t("detail.sectionTokens"))}</h3>
+      <div class="detail-grid detail-grid-compact">${tokenFields.join("")}</div>
+    </section>
+    <section class="detail-section">
+      <h3>${esc(t("detail.sectionContent"))}</h3>
+      ${contentHtml}
+    </section>`;
+}
+
+async function openRequestDetail(eventId) {
+  const modal = $("detailModal");
+  if (!modal || !eventId) return;
+  state.detailEventId = String(eventId);
+  state.detailData = null;
+  state.detailPayloads = {};
+  modal.hidden = false;
+  document.body.classList.add("modal-open");
+  $("detailTitle").textContent = t("detail.title");
+  $("detailSubtitle").textContent = t("detail.loading");
+  $("detailBody").innerHTML = `<div class="empty">${esc(t("detail.loading"))}</div>`;
+  try {
+    const data = await getJSON("/api/stats/request?id=" + encodeURIComponent(state.detailEventId));
+    if (state.detailEventId !== String(eventId)) return;
+    state.detailData = data;
+    renderDetail(data);
+  } catch (err) {
+    if (state.detailEventId !== String(eventId)) return;
+    $("detailSubtitle").textContent = "";
+    $("detailBody").innerHTML = `<div class="empty">${esc(t("detail.loadFailed", { message: err.message }))}</div>`;
+  }
+}
+
+function closeRequestDetail() {
+  const modal = $("detailModal");
+  if (!modal) return;
+  modal.hidden = true;
+  document.body.classList.remove("modal-open");
+  state.detailEventId = "";
+}
+
+async function copyToClipboard(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch (_) {}
+  }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (_) {}
+  document.body.removeChild(area);
+  if (!ok) throw new Error(t("detail.copyFailed"));
 }
 
 function bindControls() {
@@ -1837,6 +2041,55 @@ function bindControls() {
     state.recentPage += 1;
     loadRecentOnly();
   });
+  $("recentTbody").addEventListener("click", (evt) => {
+    const row = evt.target.closest("tr[data-event-id]");
+    if (!row) return;
+    openRequestDetail(row.dataset.eventId);
+  });
+  const recentCard = $("recentCard");
+  if (recentCard) {
+    recentCard.addEventListener("toggle", () => {
+      if (recentCard.open) loadRecentOnly();
+    });
+  }
+  $("detailClose").addEventListener("click", closeRequestDetail);
+  $("detailModal").addEventListener("click", (evt) => {
+    if (evt.target === $("detailModal")) closeRequestDetail();
+  });
+  document.addEventListener("keydown", (evt) => {
+    if (evt.key === "Escape" && !$("detailModal").hidden) closeRequestDetail();
+  });
+  $("detailBody").addEventListener("click", async (evt) => {
+    const tab = evt.target.closest("button[data-payload-tab]");
+    if (tab) {
+      const target = tab.dataset.payloadTab;
+      $("detailBody").querySelectorAll("button[data-payload-tab]").forEach((btn) => {
+        const active = btn.dataset.payloadTab === target;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      $("detailBody").querySelectorAll("[data-payload-panel]").forEach((panel) => {
+        panel.hidden = panel.dataset.payloadPanel !== target;
+      });
+      return;
+    }
+    const button = evt.target.closest("button[data-copy-payload]");
+    if (!button) return;
+    const text = state.detailPayloads[button.dataset.copyPayload] || "";
+    if (!text) return;
+    button.disabled = true;
+    try {
+      await copyToClipboard(text);
+      button.textContent = t("detail.copied");
+    } catch (_) {
+      button.textContent = t("detail.copyFailed");
+    } finally {
+      setTimeout(() => {
+        button.disabled = false;
+        button.textContent = t("detail.copy");
+      }, 1200);
+    }
+  });
   $("refreshBtn").addEventListener("click", loadAll);
   $("themeToggle").addEventListener("click", toggleTheme);
   $("langSeg").addEventListener("click", (evt) => {
@@ -1870,4 +2123,6 @@ initCustomSelects();
 updateRangeUI();
 bindControls();
 loadAll();
-setInterval(loadAll, 60000);
+setInterval(() => {
+  if (!document.hidden) loadAll({ refreshRecent: false });
+}, 60000);

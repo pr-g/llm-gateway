@@ -130,6 +130,7 @@ def apply_reasoning_metadata(
             default_level = effort.get("default_level")
     if isinstance(default_level, str) and default_level.strip():
         entry["default_reasoning_level"] = default_level.strip().lower()
+    entry.pop("effort", None)
 
 
 def _canonical(item: dict[str, Any]) -> Limits:

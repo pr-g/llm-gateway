@@ -8,6 +8,7 @@ from typing import Any
 from ..catalog import CatalogSyncer
 from ..config import Config
 from ..constants import LOG
+from ..model_metadata import normalize_reasoning_levels, positive_int
 from ..routing import is_model_excluded
 
 
@@ -56,6 +57,29 @@ def build_models_payload(
                 continue
             seen.add(model_id)
             matched_provider = config.match_provider(model_id)
+            bare_model = (
+                model_id.split("/", 1)[1] if "/" in model_id else model_id
+            )
+            native_protocols: list[str] = []
+            if matched_provider is not None:
+                if matched_provider.protocols_configured:
+                    native_protocols = (
+                        matched_provider.native_protocols_for_model(
+                            model_id, bare_model
+                        )
+                    )
+                elif (
+                    matched_provider.responses_mode
+                    == "via_chat_completions"
+                ):
+                    native_protocols = ["chat_completions"]
+                else:
+                    native_protocols = ["responses"]
+            reasoning_levels = normalize_reasoning_levels(
+                item.get("supported_reasoning_levels")
+            )
+            input_modalities = item.get("input_modalities")
+            output_modalities = item.get("output_modalities")
             models.append(
                 {
                     "id": model_id,
@@ -64,6 +88,30 @@ def build_models_payload(
                     "owned_by": (
                         matched_provider.id if matched_provider else "unknown"
                     ),
+                    "context_window": positive_int(
+                        item.get("max_context_window")
+                    )
+                    or positive_int(item.get("context_window"))
+                    or 0,
+                    "max_output_tokens": positive_int(
+                        item.get("max_output_tokens")
+                    )
+                    or 0,
+                    "input_modalities": (
+                        input_modalities
+                        if isinstance(input_modalities, list)
+                        else []
+                    ),
+                    "output_modalities": (
+                        output_modalities
+                        if isinstance(output_modalities, list)
+                        else []
+                    ),
+                    "supported_reasoning_levels": reasoning_levels,
+                    "default_reasoning_level": str(
+                        item.get("default_reasoning_level") or ""
+                    ).strip().lower(),
+                    "native_protocols": native_protocols,
                 }
             )
     models.sort(

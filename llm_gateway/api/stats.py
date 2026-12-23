@@ -54,6 +54,25 @@ def query_stats_api(
             result=query("result"),
             request_id=query("request_id"),
         )
+    if route == "/api/stats/request":
+        try:
+            event_id = int(query("id", "0") or "0")
+        except ValueError:
+            event_id = 0
+        detail = stats.query_request_detail(
+            event_id=event_id,
+            request_id=query("request_id"),
+        )
+        if detail is None:
+            return {
+                "event": None,
+                "record": None,
+                "records_enabled": bool(
+                    getattr(stats, "enabled", False)
+                    and getattr(stats, "record_content", False)
+                ),
+            }
+        return detail
     if route == "/api/stats/quotas":
         return stats.query_quotas()
     if route == "/api/stats/storage":

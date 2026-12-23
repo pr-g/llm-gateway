@@ -440,7 +440,7 @@ function modelRow(model) {
       <td class="col-num" title="${esc(exactContext ? `${exactContext} tokens` : '')}">${esc(fmtTokens(model.context_window))}</td>
       <td class="col-num" title="${esc(exactOutput ? `${exactOutput} tokens` : '')}">${esc(fmtTokens(model.max_output_tokens))}</td>
       <td class="col-modality">${esc(modalityText(model.input_modalities))}</td>
-      <td class="col-reasoning">${esc(reasoningText(model.reasoning_levels))}</td>
+      <td class="col-reasoning">${esc(reasoningText(model.supported_reasoning_levels))}</td>
       <td class="col-price">${pricingSummary(model.pricing)}</td>
       <td class="col-expand"><button class="expand-btn" type="button" aria-expanded="${open}" aria-label="${esc(open ? t('model.collapse', { name }) : t('model.expand', { name }))}" title="${esc(open ? t('model.collapseTitle') : t('model.expandTitle'))}">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
@@ -478,7 +478,7 @@ function modelDetailRow(model) {
               <div><dt>${esc(t('model.maxOutput'))}</dt><dd>${esc(fmtTokens(model.max_output_tokens))}${exactOutput ? ` <span class="spec-exact">${esc(exactOutput)}</span>` : ''}</dd></div>
               <div><dt>${esc(t('model.inputModalities'))}</dt><dd>${esc(modalityText(model.input_modalities))}</dd></div>
               <div><dt>${esc(t('model.outputModalities'))}</dt><dd>${esc(modalityText(model.output_modalities))}</dd></div>
-              <div><dt>${esc(t('model.reasoningLevels'))}</dt><dd>${reasoningChips(model.reasoning_levels)}</dd></div>
+              <div><dt>${esc(t('model.reasoningLevels'))}</dt><dd>${reasoningChips(model.supported_reasoning_levels)}</dd></div>
             </dl>
           </section>
           <section class="detail-block">
@@ -650,6 +650,19 @@ function renderSystem(data) {
   const gateway = data.gateway || {};
   const catalog = data.catalog || {};
   const storage = data.storage || {};
+  const recordMaxBytes = storage.records_max_bytes
+    ? t('system.recordsMaxPayload', { size: fmtBytes(storage.records_max_bytes) })
+    : t('system.recordsUnlimited');
+  const recordLimits = [
+    t('system.recordsBytes', { size: fmtBytes(storage.records_bytes || 0) }),
+    storage.records_max_total_bytes
+      ? t('system.recordsMaxTotal', { size: fmtBytes(storage.records_max_total_bytes) })
+      : t('system.recordsMaxTotalUnlimited'),
+    recordMaxBytes,
+    storage.records_max_rows
+      ? t('system.recordsMaxRows', { rows: fmtNum(storage.records_max_rows) })
+      : '',
+  ].filter(Boolean).join(' · ');
   const cacheRows = Object.entries(catalog.provider_cache || {}).map(([id, item]) => `<tr><td><code>${esc(id)}</code></td><td>${fmtNum(item.model_count || 0)}</td><td>${esc(fmtTime(item.checked_at))}</td><td>${item.source_url ? `<code>${esc(item.source_url)}</code>` : '-'}</td></tr>`).join('');
   const catalogError = catalog.error ? `<div class="banner show error">${esc(t('system.snapshotError', { error: catalog.error }))}</div>` : '';
   app.innerHTML = `
@@ -659,6 +672,7 @@ function renderSystem(data) {
       <div class="card kpi"><div class="label">${esc(t('system.catalog'))}</div><div class="value">${fmtNum(catalog.model_count || 0)}</div><div class="hint">${esc(t('provider.kpi.updatedAt', { time: fmtTime(catalog.updated_at) }))}</div></div>
       <div class="card kpi"><div class="label">${esc(t('system.autoRefresh'))}</div><div class="value">${gateway.refresh_interval_sec || 0}s</div><div class="hint">${esc(t('system.ttlHint'))}</div></div>
       <div class="card kpi"><div class="label">${esc(t('system.storageUsage'))}</div><div class="value">${fmtBytes(storage.total_bytes || 0)}</div><div class="hint">${esc(t('system.storageHint', { rows: fmtNum(storage.rows || 0), days: storage.retention_days || 0 }))}</div></div>
+      <div class="card kpi"><div class="label">${esc(t('system.records'))}</div><div class="value">${storage.records_enabled ? fmtBytes(storage.records_bytes || 0) : '-'}</div><div class="hint">${storage.records_enabled ? esc(t('system.recordsEnabled', { rows: fmtNum(storage.records_rows || 0), days: storage.records_retention_days || 0 })) : esc(t('system.recordsDisabled'))}</div></div>
     </div>
     <div class="section-title"><h2>${esc(t('system.runtimeConfig'))}</h2></div>
     <section class="card"><dl class="kv">
@@ -667,6 +681,7 @@ function renderSystem(data) {
       <dt>${esc(t('system.modelCache'))}</dt><dd><code>${esc(gateway.model_cache_path || '-')}</code></dd>
       <dt>${esc(t('system.codexCatalog'))}</dt><dd><code>${esc(gateway.codex_catalog_path || '-')}</code></dd>
       <dt>${esc(t('system.statsDb'))}</dt><dd>${storage.enabled ? `<code>${esc(storage.file || '-')}</code>` : esc(t('system.disabled'))}${storage.enabled ? ` · ${fmtBytes(storage.db_bytes || 0)} + WAL ${fmtBytes(storage.wal_bytes || 0)}` : ''}</dd>
+      <dt>${esc(t('system.records'))}</dt><dd>${storage.records_enabled ? `${esc(t('system.recordsEnabled', { rows: fmtNum(storage.records_rows || 0), days: storage.records_retention_days || 0 }))} · ${esc(recordLimits)}` : esc(t('system.recordsDisabled'))}</dd>
     </dl></section>
     <div class="section-title"><h2>${esc(t('system.providerCache'))}</h2><span class="meta">${esc(t('system.providerCacheMeta'))}</span></div>
     <div class="table-wrap"><table>
@@ -715,42 +730,83 @@ function normalizePublicOrigin(value, fallback) {
     return fallback;
   }
 }
-function buildVscodeConfig(data, origin) {
-  const defaultModel = (data && data.gateway && data.gateway.default_model) || '<provider>/<model>';
-  const models = Array.isArray(data && data.models) ? data.models : [];
-  const modelInfo = models.find((item) => item.slug === defaultModel) || {};
+function vscodeProtocolForModel(modelInfo) {
+  if (!modelInfo) return 'chat-completions';
+  const native = Array.isArray(modelInfo.native_protocols) ? modelInfo.native_protocols : [];
+  const compatibility = Array.isArray(modelInfo.compatibility) ? modelInfo.compatibility : [];
+  if (native.includes('responses') || compatibility.some((item) => item.route === '/v1/responses')) {
+    return 'responses';
+  }
+  if (native.includes('messages')) return 'messages';
+  return 'chat-completions';
+}
+function modelSupportsResponses(modelInfo) {
+  return vscodeProtocolForModel(modelInfo) === 'responses';
+}
+function vscodeEndpointPath(apiType) {
+  if (apiType === 'responses') return '/v1/responses';
+  if (apiType === 'messages') return '/v1/messages';
+  return '/v1/chat/completions';
+}
+function buildVscodeModel(modelInfo, origin, apiType = 'responses', providerApiType = apiType) {
+  const id = String(modelInfo.slug || '');
   let contextWindow = Number(modelInfo.context_window || 0);
   if (!Number.isFinite(contextWindow) || contextWindow < 1024) contextWindow = 128000;
   let maxOutputTokens = Number(modelInfo.max_output_tokens || 0);
   if (!Number.isFinite(maxOutputTokens) || maxOutputTokens < 1) maxOutputTokens = Math.min(16000, contextWindow);
   if (maxOutputTokens >= contextWindow) maxOutputTokens = Math.max(1, Math.floor(contextWindow / 4));
   const model = {
-    id: defaultModel,
-    name: modelInfo.display_name || defaultModel,
-    url: `${origin}/v1/responses`,
+    id,
+    name: modelInfo.display_name || id,
+    url: `${origin}${vscodeEndpointPath(apiType)}`,
     toolCalling: true,
     maxInputTokens: Math.max(1, contextWindow - maxOutputTokens),
     maxOutputTokens,
-    statefulResponses: false,
+    ...(apiType === 'responses' ? { statefulResponses: false } : {}),
   };
+  if (apiType !== providerApiType) model.apiType = apiType;
   const modalities = Array.isArray(modelInfo.input_modalities) ? modelInfo.input_modalities : [];
   if (modalities.includes('image')) model.vision = true;
-  const reasoningLevels = Array.isArray(modelInfo.reasoning_levels)
-    ? modelInfo.reasoning_levels
+  const reasoningLevels = Array.isArray(modelInfo.supported_reasoning_levels)
+    ? modelInfo.supported_reasoning_levels
       .map((level) => (typeof level === 'string' ? level : level && level.effort))
       .filter(Boolean)
     : [];
   if (reasoningLevels.length) {
     model.thinking = true;
     model.supportsReasoningEffort = reasoningLevels;
+    model.reasoningEffortFormat = apiType;
   }
+  return model;
+}
+function vscodeCatalogModels(data) {
+  const defaultModel = (data && data.gateway && data.gateway.default_model) || '<provider>/<model>';
+  const models = Array.isArray(data && data.models) ? data.models : [];
+  const rank = { responses: 0, messages: 1, 'chat-completions': 2 };
+  return models
+    .filter((item) => item && item.slug && item.visibility !== 'hide')
+    .sort((a, b) => {
+      if (a.slug === defaultModel && b.slug !== defaultModel) return -1;
+      if (b.slug === defaultModel && a.slug !== defaultModel) return 1;
+      const protocolDiff = rank[vscodeProtocolForModel(a)] - rank[vscodeProtocolForModel(b)];
+      if (protocolDiff) return protocolDiff;
+      return String(a.slug).localeCompare(String(b.slug), numberLocale());
+    });
+}
+function buildVscodeConfig(data, origin) {
+  const defaultModel = (data && data.gateway && data.gateway.default_model) || '<provider>/<model>';
+  const models = Array.isArray(data && data.models) ? data.models : [];
+  const visible = vscodeCatalogModels(data);
+  const fallback = models.find((item) => item.slug === defaultModel) || { slug: defaultModel };
+  const selected = visible[0] || fallback;
+  const apiType = vscodeProtocolForModel(selected);
   return JSON.stringify([
     {
       name: 'LLM Gateway',
       vendor: 'customendpoint',
       apiKey: '${input:llmGatewayApiKey}',
-      apiType: 'responses',
-      models: [model],
+      apiType,
+      models: [buildVscodeModel(selected, origin, apiType, apiType)],
     },
   ], null, 2);
 }
@@ -790,17 +846,21 @@ function renderApiKeys(data) {
   const applyEnabled = access.apply_enabled !== false;
   const tokens = Array.isArray(access.tokens) ? access.tokens : [];
   const vscodeConfig = buildVscodeConfig(data, origin);
+  const vscodeModels = vscodeCatalogModels(data);
+  const vscodeNote = !vscodeModels.length
+    ? t('apikey.vscodeNoModels')
+    : (modelSupportsResponses(vscodeModels[0]) ? t('apikey.vscodeAllModelsNote') : t('apikey.vscodeNoResponsesNote'));
   const endpointRows = [
     ['customBaseUrl', 'apikey.endpointBase', `${origin}/v1`],
-    ['customResponsesUrl', 'apikey.endpointResponses', `${origin}/v1/responses`],
+    ['customResponsesUrl', 'apikey.endpointResponses', `${origin}/v1/responses`, true],
     ['customChatUrl', 'apikey.endpointChat', `${origin}/v1/chat/completions`],
     ['customMessagesUrl', 'apikey.endpointMessages', `${origin}/v1/messages`],
     ['customModelsUrl', 'apikey.endpointModels', `${origin}/v1/models`],
     ['customModelId', 'apikey.modelId', defaultModel],
     ['customAuthHeader', 'apikey.authHeader', 'Authorization: Bearer <API Key>\nx-api-key: <API Key>'],
-  ].map(([id, labelKey, value]) => `
+  ].map(([id, labelKey, value, recommended]) => `
     <div class="endpoint-item">
-      <div class="endpoint-label">${esc(t(labelKey))}</div>
+      <div class="endpoint-label">${esc(t(labelKey))}${recommended ? ` <span class="badge green">${esc(t('apikey.recommended'))}</span>` : ''}</div>
       <div class="copy-row">
         <code class="endpoint-value" id="${id}">${esc(value)}</code>
         <button class="btn small" data-copy-target="${id}" type="button">${esc(t('apikey.copy'))}</button>
@@ -881,6 +941,7 @@ function renderApiKeys(data) {
           <div class="hint">${esc(t('apikey.publicOriginHint'))}</div>
         </div>
         <div class="endpoint-grid">${endpointRows}</div>
+        <div class="note protocol-guide">${t('apikey.protocolGuide')}</div>
         <div class="snippet-block">
           <div class="snippet-head">
             <span>${esc(t('apikey.vscodeTitle'))}</span>
@@ -892,6 +953,7 @@ function renderApiKeys(data) {
             <li>${t('apikey.vscodeStep3')}</li>
           </ol>
           <pre id="vscodeConfig">${esc(vscodeConfig)}</pre>
+          <div class="note">${vscodeNote}</div>
           <div class="note">${t('apikey.vscodeFullUrlNote')}</div>
           <div class="note">${t('apikey.vscodeSecretNote')}</div>
         </div>

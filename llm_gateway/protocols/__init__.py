@@ -2,6 +2,7 @@
 
 from ..errors import UnsupportedFeatureError
 from .chat import chat_completions_to_responses_json, responses_to_chat_completions
+from .common import normalize_responses_payload
 from .responses_to_anthropic_messages import (
     anthropic_messages_to_responses_json,
     responses_to_anthropic_messages,
@@ -23,6 +24,7 @@ __all__ = [
     "chat_completions_to_responses_json",
     "chat_tool_alias_for",
     "find_chat_tool_binding",
+    "normalize_responses_payload",
     "responses_to_chat_completions",
     "responses_to_anthropic_messages",
     "stream_chat_completions_as_responses",

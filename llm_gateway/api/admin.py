@@ -7,6 +7,7 @@ from typing import Any
 from ..catalog import CatalogSyncer
 from ..config import Config
 from ..constants import LOG
+from ..model_metadata import normalize_reasoning_levels, positive_int
 from ..protocols.registry import adapters_for_inbound
 from ..routing import public_endpoint_url, route_for_protocol
 from ..stats import StatsStore
@@ -87,14 +88,9 @@ def build_admin_overview(
         provider_model_counts[provider.id] = (
             provider_model_counts.get(provider.id, 0) + 1
         )
-        reasoning_levels = raw_model.get("supported_reasoning_levels")
-        if not isinstance(reasoning_levels, list):
-            effort = raw_model.get("effort")
-            reasoning_levels = (
-                effort.get("supported_levels")
-                if isinstance(effort, dict)
-                else []
-            )
+        reasoning_levels = normalize_reasoning_levels(
+            raw_model.get("supported_reasoning_levels")
+        )
         models.append(
             {
                 "slug": slug,
@@ -105,17 +101,21 @@ def build_admin_overview(
                 "visibility": str(raw_model.get("visibility") or "list"),
                 "native_protocols": native_protocols,
                 "compatibility": compatibility,
-                "context_window": int(
+                "context_window": positive_int(
                     raw_model.get("max_context_window")
-                    or raw_model.get("context_window")
-                    or 0
-                ),
-                "max_output_tokens": int(
-                    raw_model.get("max_output_tokens") or 0
-                ),
+                )
+                or positive_int(raw_model.get("context_window"))
+                or 0,
+                "max_output_tokens": positive_int(
+                    raw_model.get("max_output_tokens")
+                )
+                or 0,
                 "input_modalities": raw_model.get("input_modalities") or [],
                 "output_modalities": raw_model.get("output_modalities") or [],
-                "reasoning_levels": reasoning_levels,
+                "supported_reasoning_levels": reasoning_levels,
+                "default_reasoning_level": str(
+                    raw_model.get("default_reasoning_level") or ""
+                ).strip().lower(),
                 "protocols_configured": provider.protocols_configured,
                 "pricing": pricing_payload,
             }

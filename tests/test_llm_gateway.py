@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import random
 import socket
 import sqlite3
 import subprocess
@@ -38,6 +39,7 @@ from llm_gateway import routing as gw_routing  # noqa: E402
 from llm_gateway import runtime as gw_runtime  # noqa: E402
 from llm_gateway import server as gw_server  # noqa: E402
 from llm_gateway import stats as gw_stats  # noqa: E402
+from llm_gateway.stats import payloads as gw_payloads  # noqa: E402
 
 
 def _free_port() -> int:
@@ -564,6 +566,41 @@ class ConfigAndCatalogTests(unittest.TestCase):
                 self.assertEqual(
                     gw_config.Config(path).ui_language, expected
                 )
+
+    def test_stats_records_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+            base["stats"]["enabled"] = False
+            base["stats"]["db_path"] = str(Path(tmp) / "usage.db")
+            base["stats"]["records"] = {
+                "enabled": False,
+                "retention_days": 7,
+                "max_bytes": 4096,
+                "max_rows": 42,
+                "max_total_bytes": 123456,
+            }
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(base), encoding="utf-8")
+            config = gw_config.Config(path)
+            self.assertFalse(config.stats_record_content)
+            self.assertEqual(config.stats_content_retention_days, 7)
+            self.assertEqual(config.stats_content_max_bytes, 4096)
+            self.assertEqual(config.stats_content_max_rows, 42)
+            self.assertEqual(config.stats_content_max_total_bytes, 123456)
+
+            base["stats"].pop("records")
+            base["stats"]["record_content"] = False
+            base["stats"]["content_retention_days"] = 3
+            path.write_text(json.dumps(base), encoding="utf-8")
+            legacy = gw_config.Config(path)
+            self.assertFalse(legacy.stats_record_content)
+            self.assertEqual(legacy.stats_content_retention_days, 3)
+            self.assertEqual(legacy.stats_content_max_bytes, 2 * 1024 * 1024)
+            self.assertEqual(legacy.stats_content_max_rows, 2000)
+            self.assertEqual(
+                legacy.stats_content_max_total_bytes,
+                5 * 1024 * 1024 * 1024,
+            )
 
     def test_legacy_models_endpoint_warning(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2690,6 +2727,289 @@ class UsageStatsUnitTests(unittest.TestCase):
                 by_request["events"][0]["total_tokens"], 400
             )
 
+    def test_request_content_compression_truncation_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "usage.db"
+            store = gw_stats.StatsStore(
+                db_path,
+                retention_days=90,
+                enabled=True,
+                record_content=True,
+                content_retention_days=1,
+                content_max_bytes=32,
+                content_max_rows=2,
+            )
+            self.addCleanup(store.close)
+            now = time.time()
+            long_body = '{"input":"' + "x" * 100 + '"}'
+
+            def record(
+                request_id: str,
+                ts: float,
+                reasoning_effort: str = "",
+            ) -> None:
+                store.record(
+                    provider="primary",
+                    canonical_model="primary/model-a",
+                    upstream_model="model-a",
+                    route="/v1/responses",
+                    client="codex",
+                    status=200,
+                    duration_ms=10,
+                    metrics=gw_stats.UsageMetrics(
+                        input_tokens=10,
+                        uncached_input_tokens=10,
+                        total_tokens=10,
+                    ),
+                    request_id=request_id,
+                    reasoning_effort=reasoning_effort,
+                    request_body=long_body,
+                    upstream_request_body='{"model":"model-a"}',
+                    upstream_response_body='{"raw":true}',
+                    response_body='{"ok":true}',
+                    ts=ts,
+                )
+
+            record("old", now - 2 * 86400)
+            for index in range(3):
+                record(f"new-{index}", now + index, "high")
+            store.flush()
+            store.prune_now()
+
+            storage = store.query_storage()
+            self.assertTrue(storage["records_enabled"])
+            self.assertEqual(storage["records_rows"], 2)
+            self.assertGreater(storage["records_bytes"], 0)
+            self.assertEqual(storage["records_retention_days"], 1)
+            self.assertEqual(storage["records_max_bytes"], 32)
+            self.assertEqual(storage["records_max_rows"], 2)
+            self.assertEqual(
+                storage["records_max_total_bytes"],
+                5 * 1024 * 1024 * 1024,
+            )
+
+            recent = store.query_recent(10)
+            by_request = {
+                event["request_id"]: event for event in recent["events"]
+            }
+            self.assertFalse(by_request["old"]["has_record"])
+            self.assertTrue(by_request["new-2"]["has_record"])
+            self.assertEqual(by_request["new-2"]["reasoning_effort"], "high")
+
+            old_detail = store.query_request_detail(request_id="old")
+            self.assertIsNotNone(old_detail)
+            self.assertFalse(old_detail["record"]["available"])
+
+            newest = store.query_request_detail(request_id="new-2")
+            self.assertTrue(newest["records_enabled"])
+            self.assertTrue(newest["record"]["available"])
+            self.assertEqual(newest["event"]["reasoning_effort"], "high")
+            self.assertTrue(newest["record"]["request_truncated"])
+            self.assertEqual(newest["record"]["request_size"], len(long_body))
+            self.assertEqual(
+                len(newest["record"]["request_body"].encode("utf-8")), 32
+            )
+            self.assertEqual(
+                newest["record"]["upstream_request_body"],
+                '{"model":"model-a"}',
+            )
+            self.assertEqual(
+                newest["record"]["upstream_response_body"],
+                '{"raw":true}',
+            )
+            self.assertFalse(
+                newest["record"]["upstream_response_truncated"]
+            )
+            self.assertEqual(
+                newest["record"]["response_body"], '{"ok":true}'
+            )
+
+            conn = sqlite3.connect(str(db_path))
+            try:
+                blob = conn.execute(
+                    """
+                    SELECT request_body FROM request_records
+                    WHERE event_id = ?
+                    """,
+                    (newest["event"]["id"],),
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertIsInstance(blob, bytes)
+            self.assertNotIn(b'{"input"', blob)
+
+    def test_request_content_total_bytes_cap_prunes_oldest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "usage.db"
+            store = gw_stats.StatsStore(
+                db_path,
+                enabled=True,
+                record_content=True,
+                content_retention_days=90,
+                content_max_bytes=0,
+                content_max_rows=0,
+                content_max_total_bytes=5 * 1024 * 1024,
+            )
+            self.addCleanup(store.close)
+            now = time.time()
+            for index in range(4):
+                store.record(
+                    provider="primary",
+                    canonical_model="primary/model-a",
+                    upstream_model="model-a",
+                    route="/v1/responses",
+                    client="codex",
+                    status=200,
+                    duration_ms=10,
+                    request_id=f"cap-{index}",
+                    request_body=(
+                        f'{{"i":{index},"pad":"'
+                        + ("abcdef" * (200 + index * 50))
+                        + '"}}'
+                    ),
+                    ts=now + index,
+                )
+            store.flush()
+            conn = sqlite3.connect(str(db_path))
+            try:
+                sizes = [
+                    int(row[0] or 0)
+                    for row in conn.execute(
+                        """
+                        SELECT COALESCE(LENGTH(request_body), 0) +
+                               COALESCE(LENGTH(upstream_request_body), 0) +
+                               COALESCE(LENGTH(upstream_response_body), 0) +
+                               COALESCE(LENGTH(response_body), 0)
+                        FROM request_records
+                        ORDER BY event_id ASC
+                        """
+                    )
+                ]
+            finally:
+                conn.close()
+            self.assertEqual(len(sizes), 4)
+            store.content_max_total_bytes = sizes[2] + sizes[3] + 1
+            store.prune_now()
+
+            storage = store.query_storage()
+            self.assertEqual(storage["records_rows"], 2)
+            self.assertLessEqual(
+                storage["records_bytes"],
+                store.content_max_total_bytes,
+            )
+            for index in (0, 1):
+                detail = store.query_request_detail(
+                    request_id=f"cap-{index}"
+                )
+                self.assertIsNotNone(detail)
+                self.assertFalse(detail["record"]["available"])
+            for index in (2, 3):
+                detail = store.query_request_detail(
+                    request_id=f"cap-{index}"
+                )
+                self.assertIsNotNone(detail)
+                self.assertTrue(detail["record"]["available"])
+
+    def test_request_content_total_bytes_cap_enforced_on_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "usage.db"
+            cap = 500
+            store = gw_stats.StatsStore(
+                db_path,
+                enabled=True,
+                record_content=True,
+                content_retention_days=90,
+                content_max_bytes=0,
+                content_max_rows=0,
+                content_max_total_bytes=cap,
+            )
+            self.addCleanup(store.close)
+            seed = random.Random(7)
+            now = time.time()
+            for index in range(5):
+                payload = "".join(
+                    seed.choice(
+                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                        "0123456789"
+                    )
+                    for _ in range(200)
+                )
+                store.record(
+                    provider="primary",
+                    canonical_model="primary/model-a",
+                    upstream_model="model-a",
+                    route="/v1/responses",
+                    client="codex",
+                    status=200,
+                    duration_ms=10,
+                    request_id=f"write-cap-{index}",
+                    request_body=payload,
+                    ts=now + index,
+                )
+            store.flush()
+
+            storage = store.query_storage()
+            self.assertGreater(storage["records_rows"], 0)
+            self.assertLess(storage["records_rows"], 5)
+            self.assertLessEqual(storage["records_bytes"], cap)
+            oldest = store.query_request_detail(request_id="write-cap-0")
+            newest = store.query_request_detail(request_id="write-cap-4")
+            self.assertFalse(oldest["record"]["available"])
+            self.assertTrue(newest["record"]["available"])
+
+    def test_request_content_recording_can_be_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "usage.db"
+            store = gw_stats.StatsStore(
+                Path(tmp) / "disabled.db",
+                enabled=False,
+                record_content=True,
+            )
+            self.assertFalse(store.record_content)
+
+            store = gw_stats.StatsStore(
+                db_path,
+                enabled=True,
+                record_content=False,
+            )
+            self.addCleanup(store.close)
+            store.record(
+                provider="primary",
+                canonical_model="primary/model-a",
+                upstream_model="model-a",
+                route="/v1/responses",
+                client="codex",
+                status=200,
+                duration_ms=10,
+                request_id="no-content",
+                request_body='{"input":"secret"}',
+                response_body='{"output":"secret"}',
+            )
+            store.flush()
+            storage = store.query_storage()
+            self.assertFalse(storage["records_enabled"])
+            self.assertEqual(storage["records_rows"], 0)
+            detail = store.query_request_detail(request_id="no-content")
+            self.assertIsNotNone(detail)
+            self.assertFalse(detail["records_enabled"])
+            self.assertFalse(detail["record"]["available"])
+            self.assertEqual(detail["record"]["request_body"], "")
+
+    def test_payload_helpers_unlimited_and_utf8_safe_truncation(self):
+        blob, size, truncated = gw_payloads.encode_payload("你好世界", 0)
+        self.assertFalse(truncated)
+        self.assertEqual(size, 12)
+        self.assertEqual(gw_payloads.decode_payload(blob), "你好世界")
+
+        blob, size, truncated = gw_payloads.encode_payload("你好世界", 4)
+        self.assertTrue(truncated)
+        self.assertEqual(size, 12)
+        self.assertEqual(gw_payloads.decode_payload(blob), "你")
+
+        buffer = gw_proxy._PayloadBuffer(0)
+        buffer.feed(b"hello")
+        self.assertEqual(buffer.text(), "hello")
+
     def test_request_id_schema_migration(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "usage.db"
@@ -2732,6 +3052,39 @@ class UsageStatsUnitTests(unittest.TestCase):
             self.assertEqual(len(recent["events"]), 1)
             self.assertEqual(recent["events"][0]["request_id"], "")
             self.assertEqual(recent["events"][0]["total_tokens"], 123)
+
+    def test_request_record_schema_migration_adds_upstream_response(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "usage.db"
+            legacy_schema = gw_stats.StatsStore.SCHEMA_SQL
+            for line in (
+                "        upstream_response_body BLOB,\n",
+                "        upstream_response_size INTEGER NOT NULL DEFAULT 0,\n",
+                "        upstream_response_truncated INTEGER NOT NULL DEFAULT 0,\n",
+            ):
+                legacy_schema = legacy_schema.replace(line, "")
+            self.assertNotIn("upstream_response_body", legacy_schema)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(legacy_schema)
+            finally:
+                conn.close()
+
+            store = gw_stats.StatsStore(db_path, enabled=True)
+            self.addCleanup(store.close)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                columns = {
+                    row[1]
+                    for row in conn.execute(
+                        "PRAGMA table_info(request_records)"
+                    )
+                }
+            finally:
+                conn.close()
+            self.assertIn("upstream_response_body", columns)
+            self.assertIn("upstream_response_size", columns)
+            self.assertIn("upstream_response_truncated", columns)
 
     def test_catalog_fetch_failure_is_cached(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -5106,6 +5459,20 @@ class EndToEndGatewayTests(unittest.TestCase):
         )
         self.addCleanup(self.gateway.close)
 
+    def _wait_request_detail(self, query: str) -> dict:
+        detail: dict = {}
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            status, _, body = self.gateway.get(
+                "/api/stats/request?" + query
+            )
+            if status == 200:
+                detail = json.loads(body)
+                if detail.get("event"):
+                    return detail
+            time.sleep(0.05)
+        return detail
+
     def test_responses_to_anthropic_messages_adapter_end_to_end(self):
         ds_port = self.deepseek.server_address[1]
         config = {
@@ -5262,6 +5629,390 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertEqual(timeseries["buckets"], [today])
         self.assertEqual(sum(timeseries["totals"]), 130)
 
+    def test_models_payload_exposes_custom_endpoint_capabilities(self):
+        status, _, body = self.gateway.get("/v1/models")
+        self.assertEqual(status, 200)
+        by_id = {
+            item["id"]: item for item in json.loads(body)["data"]
+        }
+        deepseek = by_id["deepseek/deepseek-chat"]
+        self.assertEqual(
+            [item["effort"] for item in deepseek["supported_reasoning_levels"]],
+            ["low", "high", "max"],
+        )
+        self.assertEqual(deepseek["default_reasoning_level"], "high")
+        self.assertEqual(deepseek["native_protocols"], ["chat_completions"])
+        self.assertEqual(deepseek["context_window"], 1048576)
+        self.assertIn("image", deepseek["input_modalities"])
+
+        primary = by_id["primary/deepseek-v4.1-flash"]
+        self.assertEqual(primary["native_protocols"], ["responses"])
+        self.assertTrue(primary["supported_reasoning_levels"])
+        self.assertTrue(primary["default_reasoning_level"])
+
+    def test_api_payloads_have_standard_complete_schema(self):
+        status, _, body = self.gateway.get("/health")
+        self.assertEqual(status, 200)
+        health = json.loads(body)
+        self.assertEqual(health["status"], "ok")
+        self.assertIsInstance(health["listen"], str)
+        self.assertIsInstance(health["stats"], dict)
+        self.assertIsInstance(health["stats"].get("enabled"), bool)
+        for provider in health["providers"]:
+            self.assertEqual(
+                set(provider), {"id", "display_name", "type", "prefix"}
+            )
+
+        status, _, body = self.gateway.get("/v1/models")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(set(payload), {"object", "data"})
+        self.assertEqual(payload["object"], "list")
+        data = payload["data"]
+        self.assertTrue(data)
+        expected_model_keys = {
+            "id",
+            "object",
+            "created",
+            "owned_by",
+            "context_window",
+            "max_output_tokens",
+            "input_modalities",
+            "output_modalities",
+            "supported_reasoning_levels",
+            "default_reasoning_level",
+            "native_protocols",
+        }
+        allowed_protocols = {"responses", "chat_completions", "messages"}
+        by_id: dict[str, dict] = {}
+        for item in data:
+            self.assertEqual(set(item), expected_model_keys)
+            self.assertIsInstance(item["id"], str)
+            self.assertTrue(item["id"].strip())
+            self.assertNotIn(item["id"], by_id)
+            by_id[item["id"]] = item
+            self.assertEqual(item["object"], "model")
+            self.assertIsInstance(item["created"], int)
+            self.assertGreater(item["created"], 0)
+            self.assertIsInstance(item["owned_by"], str)
+            self.assertTrue(item["owned_by"])
+            for key in ("context_window", "max_output_tokens"):
+                self.assertIsInstance(item[key], int)
+                self.assertGreaterEqual(item[key], 0)
+            for key in ("input_modalities", "output_modalities"):
+                self.assertIsInstance(item[key], list)
+                self.assertTrue(
+                    all(isinstance(value, str) for value in item[key])
+                )
+            levels = item["supported_reasoning_levels"]
+            self.assertIsInstance(levels, list)
+            efforts = []
+            for level in levels:
+                self.assertEqual(set(level), {"effort", "description"})
+                self.assertIsInstance(level["effort"], str)
+                self.assertTrue(level["effort"])
+                self.assertEqual(
+                    level["effort"], level["effort"].lower()
+                )
+                self.assertIsInstance(level["description"], str)
+                efforts.append(level["effort"])
+            self.assertEqual(len(efforts), len(set(efforts)))
+            default = item["default_reasoning_level"]
+            self.assertIsInstance(default, str)
+            self.assertEqual(default, default.lower())
+            if default:
+                self.assertIn(default, efforts)
+            native = item["native_protocols"]
+            self.assertIsInstance(native, list)
+            self.assertTrue(set(native) <= allowed_protocols)
+            self.assertEqual(len(native), len(set(native)))
+        self.assertEqual(
+            data[0]["id"], "primary/deepseek-v4.1-flash"
+        )
+
+        status, _, body = self.gateway.get("/api/admin/overview")
+        self.assertEqual(status, 200)
+        overview = json.loads(body)
+        self.assertTrue(
+            {
+                "gateway",
+                "catalog",
+                "providers",
+                "models",
+                "storage",
+                "access",
+            }
+            <= set(overview)
+        )
+        admin_visible: dict[str, dict] = {}
+        for model in overview["models"]:
+            self.assertIn("supported_reasoning_levels", model)
+            self.assertNotIn("reasoning_levels", model)
+            self.assertNotIn("effort", model)
+            self.assertIsInstance(
+                model["supported_reasoning_levels"], list
+            )
+            self.assertIsInstance(model["default_reasoning_level"], str)
+            self.assertEqual(
+                model["default_reasoning_level"],
+                model["default_reasoning_level"].lower(),
+            )
+            if model["visibility"] != "hide":
+                admin_visible[model["slug"]] = model
+        self.assertEqual(set(admin_visible), set(by_id))
+        for model_id, item in by_id.items():
+            model = admin_visible[model_id]
+            for key in (
+                "context_window",
+                "max_output_tokens",
+                "input_modalities",
+                "output_modalities",
+                "supported_reasoning_levels",
+                "default_reasoning_level",
+                "native_protocols",
+            ):
+                self.assertEqual(
+                    model[key], item[key], f"{model_id}: {key}"
+                )
+
+        status, _, body = self.gateway.get("/v1/model_catalog.json")
+        self.assertEqual(status, 200)
+        catalog = json.loads(body)
+        self.assertEqual(set(catalog), {"models"})
+        catalog_visible: dict[str, dict] = {}
+        for model in catalog["models"]:
+            self.assertNotIn("effort", model)
+            self.assertIsInstance(model.get("slug"), str)
+            self.assertTrue(model["slug"])
+            self.assertIsInstance(model.get("display_name"), str)
+            self.assertIn(model.get("visibility"), {"list", "hide"})
+            if model["visibility"] == "hide":
+                continue
+            self.assertIsInstance(model.get("context_window"), int)
+            self.assertIsInstance(model.get("max_context_window"), int)
+            self.assertIsInstance(
+                model.get("max_output_tokens", 0), int
+            )
+            self.assertIsInstance(model.get("input_modalities"), list)
+            self.assertIsInstance(
+                model.get("supported_reasoning_levels"), list
+            )
+            catalog_visible[model["slug"]] = model
+        self.assertEqual(set(catalog_visible), set(by_id))
+        for model_id, item in by_id.items():
+            catalog_model = catalog_visible[model_id]
+            self.assertEqual(
+                catalog_model["supported_reasoning_levels"],
+                item["supported_reasoning_levels"],
+            )
+            self.assertEqual(
+                str(
+                    catalog_model.get("default_reasoning_level")
+                    or ""
+                ).lower(),
+                item["default_reasoning_level"],
+            )
+
+    def test_responses_adapters_share_standard_envelope(self):
+        ds_port = self.deepseek.server_address[1]
+        config = {
+            "listen": {"host": "127.0.0.1", "port": _free_port()},
+            "codex_catalog_path": str(
+                Path(self.temporary.name) / "envelope-models.llm.json"
+            ),
+            "providers": [
+                {
+                    "id": "msgs",
+                    "display_name": "Messages",
+                    "type": "http",
+                    "prefix": "msgs/",
+                    "strip_prefix": True,
+                    "api_key_env": "TEST_DEEPSEEK_KEY",
+                    "base_url": f"http://127.0.0.1:{ds_port}",
+                    "protocols": {
+                        "messages": {
+                            "endpoint": (
+                                f"http://127.0.0.1:{ds_port}"
+                                "/anthropic/v1/messages"
+                            )
+                        }
+                    },
+                    "adapters": {
+                        "responses_to_anthropic_messages_v1": {
+                            "profile": "deepseek"
+                        }
+                    },
+                    "models": [{"id": "deepseek-chat"}],
+                }
+            ],
+            "stats": {"enabled": False},
+        }
+        messages_gateway = _RunningGateway(
+            config, env_extra={"TEST_DEEPSEEK_KEY": "sk-test-deepseek"}
+        )
+        self.addCleanup(messages_gateway.close)
+
+        cases = [
+            ("native", self.gateway, "primary/deepseek-v4.1-flash"),
+            ("chat_adapter", self.gateway, "deepseek/deepseek-chat"),
+            ("messages_adapter", messages_gateway, "msgs/deepseek-chat"),
+        ]
+        envelope_keys = {
+            "id",
+            "object",
+            "created_at",
+            "status",
+            "model",
+            "output",
+            "output_text",
+            "usage",
+            "error",
+            "incomplete_details",
+        }
+        for name, gateway, model in cases:
+            with self.subTest(path=name):
+                status, _, body = gateway.post(
+                    "/v1/responses",
+                    {
+                        "model": model,
+                        "input": "hi",
+                        "max_output_tokens": 64,
+                    },
+                )
+                self.assertEqual(status, 200)
+                response = json.loads(body)
+                self.assertEqual(set(response), envelope_keys)
+                self.assertEqual(response["object"], "response")
+                self.assertEqual(response["status"], "completed")
+                self.assertEqual(response["model"], model)
+                self.assertIsInstance(response["id"], str)
+                self.assertTrue(response["id"])
+                self.assertIsInstance(response["created_at"], int)
+                self.assertIsInstance(response["output"], list)
+                self.assertIsInstance(response["output_text"], str)
+                self.assertIsNone(response["error"])
+                self.assertIsNone(response["incomplete_details"])
+                usage = response["usage"]
+                self.assertEqual(
+                    set(usage),
+                    {
+                        "input_tokens",
+                        "input_tokens_details",
+                        "output_tokens",
+                        "output_tokens_details",
+                        "total_tokens",
+                    },
+                )
+                self.assertEqual(
+                    set(usage["input_tokens_details"]),
+                    {"cached_tokens", "cache_write_tokens"},
+                )
+                self.assertEqual(
+                    set(usage["output_tokens_details"]),
+                    {"reasoning_tokens"},
+                )
+                self.assertEqual(
+                    usage["total_tokens"],
+                    usage["input_tokens"] + usage["output_tokens"],
+                )
+
+    def test_request_detail_returns_bodies_and_reasoning_effort(self):
+        payload = {
+            "model": "primary/deepseek-v4.1-flash",
+            "input": "hello detail",
+            "reasoning": {"effort": "high"},
+        }
+        status, headers, _ = self.gateway.post(
+            "/v1/responses",
+            payload,
+            headers={"X-Request-ID": "detail-req-1"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("x-request-id"), "detail-req-1")
+
+        detail = self._wait_request_detail("request_id=detail-req-1")
+        event = detail.get("event") or {}
+        self.assertEqual(event.get("request_id"), "detail-req-1")
+        self.assertEqual(event.get("model"), "primary/deepseek-v4.1-flash")
+        self.assertEqual(event.get("reasoning_effort"), "high")
+        record = detail.get("record") or {}
+        self.assertTrue(detail.get("records_enabled"))
+        self.assertTrue(record.get("available"))
+        self.assertFalse(record.get("request_truncated"))
+        self.assertFalse(record.get("upstream_request_truncated"))
+        self.assertFalse(record.get("response_truncated"))
+
+        client_request = json.loads(record["request_body"])
+        self.assertEqual(client_request["input"], "hello detail")
+        self.assertEqual(client_request["reasoning"], {"effort": "high"})
+        upstream_request = json.loads(record["upstream_request_body"])
+        self.assertEqual(upstream_request["model"], "deepseek-v4.1-flash")
+        self.assertEqual(upstream_request["reasoning"], {"effort": "high"})
+        upstream_response = json.loads(record["upstream_response_body"])
+        self.assertEqual(upstream_response["id"], "resp_1")
+        self.assertNotIn("output_text", upstream_response)
+        response = json.loads(record["response_body"])
+        self.assertEqual(response["id"], "resp_1")
+        self.assertEqual(response["status"], "completed")
+        self.assertIn("output_text", response)
+
+        status, _, by_id_body = self.gateway.get(
+            f"/api/stats/request?id={event['id']}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            json.loads(by_id_body)["event"]["request_id"],
+            "detail-req-1",
+        )
+
+        status, _, recent_body = self.gateway.get(
+            "/api/stats/recent?limit=10&request_id=detail-req-1"
+        )
+        self.assertEqual(status, 200)
+        recent = json.loads(recent_body)
+        self.assertEqual(recent["total"], 1)
+        self.assertTrue(recent["events"][0]["has_record"])
+        self.assertEqual(recent["events"][0]["reasoning_effort"], "high")
+
+    def test_request_detail_records_adapter_stream_sse(self):
+        payload = {
+            "model": "deepseek/deepseek-chat",
+            "input": "stream detail",
+            "stream": True,
+            "reasoning": {"effort": "max"},
+        }
+        status, _, body = self.gateway.post(
+            "/v1/responses",
+            payload,
+            headers={"X-Request-ID": "detail-stream-1"},
+        )
+        self.assertEqual(status, 200)
+        events = _sse_payloads(body)
+        self.assertEqual(events[-1]["type"], "response.completed")
+
+        detail = self._wait_request_detail("request_id=detail-stream-1")
+        event = detail.get("event") or {}
+        record = detail.get("record") or {}
+        self.assertEqual(event.get("reasoning_effort"), "max")
+        self.assertEqual(event.get("adapter"), "responses_via_chat_v1")
+        self.assertEqual(event.get("upstream_protocol"), "chat_completions")
+        self.assertTrue(record.get("available"))
+
+        client_request = json.loads(record["request_body"])
+        self.assertEqual(client_request["stream"], True)
+        self.assertEqual(client_request["reasoning"], {"effort": "max"})
+        upstream_request = json.loads(record["upstream_request_body"])
+        self.assertEqual(upstream_request["model"], "deepseek-chat")
+        self.assertEqual(upstream_request["stream"], True)
+        self.assertEqual(upstream_request["reasoning_effort"], "max")
+        self.assertNotIn("reasoning", upstream_request)
+        self.assertIn("cmpl_1", record["upstream_response_body"])
+        self.assertNotIn(
+            "response.completed", record["upstream_response_body"]
+        )
+        self.assertIn("response.completed", record["response_body"])
+        self.assertIn("hello", record["response_body"])
+
     def test_request_id_header_and_usage(self):
         def wait_recent(request_id: str) -> dict:
             recent: dict = {}
@@ -5390,6 +6141,12 @@ class EndToEndGatewayTests(unittest.TestCase):
             model["compatibility"][0]["adapter"], "responses_via_chat_v1"
         )
         self.assertEqual(
+            [item["effort"] for item in model["supported_reasoning_levels"]],
+            ["low", "high", "max"],
+        )
+        self.assertNotIn("reasoning_levels", model)
+        self.assertEqual(model["default_reasoning_level"], "high")
+        self.assertEqual(
             model["pricing"],
             {
                 "input": 2.0,
@@ -5477,6 +6234,11 @@ class EndToEndGatewayTests(unittest.TestCase):
             if path == "/admin/api-keys":
                 self.assertIn('data-page="api-keys"', page)
                 self.assertIn('id="applyForm"', admin_js)
+                self.assertIn("supportsReasoningEffort", admin_js)
+                self.assertIn("reasoningEffortFormat", admin_js)
+                self.assertIn("vscodeProtocolForModel", admin_js)
+                self.assertIn("apikey.recommended", admin_i18n)
+                self.assertIn("推荐", admin_i18n)
                 self.assertIn('id="codexSnippet"', admin_js)
 
     def test_deepseek_responses_accepts_namespace_tools(self):
@@ -5742,6 +6504,9 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertIn("模型使用占比", dashboard)
         self.assertIn('id="pieCanvas"', dashboard)
         self.assertIn('id="dateRangeInput"', dashboard)
+        self.assertIn('id="detailModal"', dashboard)
+        self.assertIn("/api/stats/request", dashboard_js)
+        self.assertIn("openRequestDetail", dashboard_js)
         self.assertIn("toggleSelected: false", dashboard_js)
         self.assertIn("onHide: () =>", dashboard_js)
         self.assertIn("if (dateRangePicker !== picker) return;", dashboard_js)
@@ -5756,7 +6521,19 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertIn("--popover-shadow", dashboard_css)
         self.assertIn("var(--on-accent)", dashboard_css)
         self.assertIn(".table-scroll-daily { max-height: 240px; }", dashboard_css)
-        self.assertIn(".table-scroll-recent { max-height: 264px;", dashboard_css)
+        self.assertIn(".table-scroll-recent { max-height: 420px;", dashboard_css)
+        self.assertIn(
+            "refreshRecent && recentOpen ? fetchRecent() : Promise.resolve(null)",
+            dashboard_js,
+        )
+        self.assertIn(
+            'loadAll({ refreshRecent: false })',
+            dashboard_js,
+        )
+        self.assertIn(
+            'recentCard.addEventListener("toggle"',
+            dashboard_js,
+        )
         self.assertNotIn('id="alertBanner"', dashboard)
         self.assertIn(':root[data-theme="dark"]', theme_css)
         self.assertIn('theme-icon-moon', dashboard)

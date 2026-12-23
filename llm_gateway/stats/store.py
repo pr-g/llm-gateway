@@ -10,6 +10,7 @@ from typing import Any
 
 from ..pricing import PricingTable, round_cost
 from .metrics import UsageMetrics, local_day_month
+from .payloads import encode_payload
 from .queries import StatsQueryMixin
 from .quota import PeriodLimit, QuotaEvaluation, QuotaRule, _BucketCounter
 
@@ -39,6 +40,7 @@ class StatsStore(StatsQueryMixin):
         outcome TEXT NOT NULL DEFAULT '',
         usage_reported INTEGER NOT NULL DEFAULT 0,
         error_type TEXT NOT NULL DEFAULT '',
+        reasoning_effort TEXT NOT NULL DEFAULT '',
         duration_ms INTEGER NOT NULL DEFAULT 0,
         ttft_ms INTEGER NOT NULL DEFAULT 0,
         input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -56,6 +58,25 @@ class StatsStore(StatsQueryMixin):
     CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts);
     CREATE INDEX IF NOT EXISTS idx_usage_day ON usage_events(day, provider, model);
     CREATE INDEX IF NOT EXISTS idx_usage_month ON usage_events(month, provider, model);
+    CREATE TABLE IF NOT EXISTS request_records (
+        event_id INTEGER PRIMARY KEY,
+        ts REAL NOT NULL,
+        route TEXT NOT NULL DEFAULT '',
+        request_body BLOB,
+        request_size INTEGER NOT NULL DEFAULT 0,
+        request_truncated INTEGER NOT NULL DEFAULT 0,
+        upstream_request_body BLOB,
+        upstream_request_size INTEGER NOT NULL DEFAULT 0,
+        upstream_request_truncated INTEGER NOT NULL DEFAULT 0,
+        upstream_response_body BLOB,
+        upstream_response_size INTEGER NOT NULL DEFAULT 0,
+        upstream_response_truncated INTEGER NOT NULL DEFAULT 0,
+        response_body BLOB,
+        response_size INTEGER NOT NULL DEFAULT 0,
+        response_truncated INTEGER NOT NULL DEFAULT 0,
+        encoding TEXT NOT NULL DEFAULT 'zlib'
+    );
+    CREATE INDEX IF NOT EXISTS idx_record_ts ON request_records(ts);
     """
 
     def __init__(
@@ -65,12 +86,27 @@ class StatsStore(StatsQueryMixin):
         pricing: PricingTable | None = None,
         quota_rules: list[QuotaRule] | None = None,
         enabled: bool = True,
+        record_content: bool = True,
+        content_retention_days: int = 30,
+        content_max_bytes: int = 2 * 1024 * 1024,
+        content_max_rows: int = 2000,
+        content_max_total_bytes: int = 5 * 1024 * 1024 * 1024,
     ):
         self.db_path = Path(db_path).expanduser()
         self.retention_days = max(1, int(retention_days or 180))
         self.pricing = pricing or PricingTable()
         self.quota_rules = list(quota_rules or [])
         self.enabled = enabled
+        self.record_content = bool(enabled and record_content)
+        self.content_retention_days = max(
+            1, int(content_retention_days or 30)
+        )
+        self.content_max_bytes = max(0, int(content_max_bytes or 0))
+        self.content_max_rows = max(0, int(content_max_rows or 0))
+        self.content_max_total_bytes = max(
+            0, int(content_max_total_bytes or 0)
+        )
+        self._content_total_bytes = 0
 
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(
             maxsize=10000
@@ -124,11 +160,33 @@ class StatsStore(StatsQueryMixin):
                 "adapter": "TEXT NOT NULL DEFAULT ''",
                 "outcome": "TEXT NOT NULL DEFAULT ''",
                 "usage_reported": "INTEGER NOT NULL DEFAULT 0",
+                "reasoning_effort": "TEXT NOT NULL DEFAULT ''",
             }
             for column, definition in migrations.items():
                 if column not in columns:
                     conn.execute(
                         f"ALTER TABLE usage_events ADD COLUMN {column} {definition}"
+                    )
+            record_columns = {
+                str(row["name"])
+                for row in conn.execute(
+                    "PRAGMA table_info(request_records)"
+                )
+            }
+            record_migrations = {
+                "upstream_response_body": "BLOB",
+                "upstream_response_size": (
+                    "INTEGER NOT NULL DEFAULT 0"
+                ),
+                "upstream_response_truncated": (
+                    "INTEGER NOT NULL DEFAULT 0"
+                ),
+            }
+            for column, definition in record_migrations.items():
+                if column not in record_columns:
+                    conn.execute(
+                        "ALTER TABLE request_records ADD COLUMN "
+                        f"{column} {definition}"
                     )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_usage_token "
@@ -167,8 +225,9 @@ class StatsStore(StatsQueryMixin):
             "DELETE FROM usage_events WHERE ts < ?", (cutoff,)
         )
         deleted = cursor.rowcount if cursor.rowcount is not None else 0
+        content_deleted = self._prune_records_conn(conn)
         conn.commit()
-        if deleted > 0:
+        if deleted > 0 or content_deleted > 0:
             try:
                 conn.execute("PRAGMA incremental_vacuum(1000);")
                 conn.commit()
@@ -178,6 +237,77 @@ class StatsStore(StatsQueryMixin):
                 "pruned %d expired usage rows (>%dd)",
                 deleted,
                 self.retention_days,
+            )
+        return deleted
+
+    def _prune_records_conn(self, conn: sqlite3.Connection) -> int:
+        deleted = 0
+        cutoff = time.time() - self.content_retention_days * 86400
+        cursor = conn.execute(
+            "DELETE FROM request_records WHERE ts < ?", (cutoff,)
+        )
+        deleted += max(0, cursor.rowcount or 0)
+        cursor = conn.execute(
+            """
+            DELETE FROM request_records
+            WHERE NOT EXISTS (
+                SELECT 1 FROM usage_events
+                WHERE usage_events.id = request_records.event_id
+            )
+            """
+        )
+        deleted += max(0, cursor.rowcount or 0)
+        if self.content_max_rows > 0:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM request_records"
+            ).fetchone()
+            excess = int(row[0] or 0) - self.content_max_rows
+            if excess > 0:
+                cursor = conn.execute(
+                    """
+                    DELETE FROM request_records
+                    WHERE event_id IN (
+                        SELECT event_id FROM request_records
+                        ORDER BY ts ASC, event_id ASC
+                        LIMIT ?
+                    )
+                    """,
+                    (excess,),
+                )
+                deleted += max(0, cursor.rowcount or 0)
+        if self.content_max_total_bytes > 0:
+            rows = conn.execute(
+                """
+                SELECT event_id,
+                       COALESCE(LENGTH(request_body), 0) +
+                       COALESCE(LENGTH(upstream_request_body), 0) +
+                       COALESCE(LENGTH(upstream_response_body), 0) +
+                       COALESCE(LENGTH(response_body), 0) AS size
+                FROM request_records
+                ORDER BY ts ASC, event_id ASC
+                """
+            ).fetchall()
+            total_bytes = sum(int(row["size"] or 0) for row in rows)
+            excess = total_bytes - self.content_max_total_bytes
+            if excess > 0:
+                remove_ids: list[int] = []
+                removed_bytes = 0
+                for row in rows:
+                    remove_ids.append(int(row["event_id"]))
+                    removed_bytes += int(row["size"] or 0)
+                    if removed_bytes >= excess:
+                        break
+                conn.executemany(
+                    "DELETE FROM request_records WHERE event_id = ?",
+                    [(event_id,) for event_id in remove_ids],
+                )
+                deleted += len(remove_ids)
+                total_bytes = max(0, total_bytes - removed_bytes)
+            self._content_total_bytes = total_bytes
+        if deleted > 0:
+            LOG.info(
+                "pruned %d expired request payload records",
+                deleted,
             )
         return deleted
 
@@ -381,27 +511,107 @@ class StatsStore(StatsQueryMixin):
     def _insert_batch(
         self, conn: sqlite3.Connection, batch: list[dict[str, Any]]
     ) -> None:
-        conn.executemany(
-            """
-            INSERT INTO usage_events (
-                request_id, ts, day, month, provider, model, upstream_model, route,
-                upstream_protocol, adapter, client, token_label, status, ok,
-                outcome, usage_reported, error_type, duration_ms, ttft_ms,
-                input_tokens, uncached_input_tokens, cache_read_tokens,
-                cache_write_tokens, output_tokens, reasoning_tokens,
-                total_tokens, cost, currency, quota_status, quota_rule
-            ) VALUES (
-                :request_id, :ts, :day, :month, :provider, :model, :upstream_model, :route,
-                :upstream_protocol, :adapter, :client, :token_label, :status, :ok,
-                :outcome, :usage_reported, :error_type, :duration_ms, :ttft_ms,
-                :input_tokens, :uncached_input_tokens, :cache_read_tokens,
-                :cache_write_tokens, :output_tokens, :reasoning_tokens,
-                :total_tokens, :cost, :currency, :quota_status, :quota_rule
+        inserted_bytes = 0
+        for event in batch:
+            request_body = str(event.pop("_request_body", "") or "")
+            upstream_request_body = str(
+                event.pop("_upstream_request_body", "") or ""
             )
-            """,
-            batch,
-        )
+            upstream_response_body = str(
+                event.pop("_upstream_response_body", "") or ""
+            )
+            response_body = str(event.pop("_response_body", "") or "")
+            cursor = conn.execute(
+                """
+                INSERT INTO usage_events (
+                    request_id, ts, day, month, provider, model, upstream_model, route,
+                    upstream_protocol, adapter, client, token_label, status, ok,
+                    outcome, usage_reported, error_type, reasoning_effort,
+                    duration_ms, ttft_ms,
+                    input_tokens, uncached_input_tokens, cache_read_tokens,
+                    cache_write_tokens, output_tokens, reasoning_tokens,
+                    total_tokens, cost, currency, quota_status, quota_rule
+                ) VALUES (
+                    :request_id, :ts, :day, :month, :provider, :model, :upstream_model, :route,
+                    :upstream_protocol, :adapter, :client, :token_label, :status, :ok,
+                    :outcome, :usage_reported, :error_type, :reasoning_effort,
+                    :duration_ms, :ttft_ms,
+                    :input_tokens, :uncached_input_tokens, :cache_read_tokens,
+                    :cache_write_tokens, :output_tokens, :reasoning_tokens,
+                    :total_tokens, :cost, :currency, :quota_status, :quota_rule
+                )
+                """,
+                event,
+            )
+            event_id = int(cursor.lastrowid or 0)
+            if event_id <= 0 or not self.record_content:
+                continue
+            if not (
+                request_body
+                or upstream_request_body
+                or upstream_response_body
+                or response_body
+            ):
+                continue
+            request_blob, request_size, request_truncated = encode_payload(
+                request_body, self.content_max_bytes
+            )
+            upstream_blob, upstream_size, upstream_truncated = (
+                encode_payload(
+                    upstream_request_body, self.content_max_bytes
+                )
+            )
+            upstream_response_blob, upstream_response_size, (
+                upstream_response_truncated
+            ) = encode_payload(
+                upstream_response_body, self.content_max_bytes
+            )
+            response_blob, response_size, response_truncated = (
+                encode_payload(response_body, self.content_max_bytes)
+            )
+            inserted_bytes += (
+                len(request_blob or b"")
+                + len(upstream_blob or b"")
+                + len(upstream_response_blob or b"")
+                + len(response_blob or b"")
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO request_records (
+                    event_id, ts, route,
+                    request_body, request_size, request_truncated,
+                    upstream_request_body, upstream_request_size,
+                    upstream_request_truncated,
+                    upstream_response_body, upstream_response_size,
+                    upstream_response_truncated,
+                    response_body, response_size, response_truncated,
+                    encoding
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'zlib')
+                """,
+                (
+                    event_id,
+                    float(event.get("ts") or 0.0),
+                    str(event.get("route") or ""),
+                    request_blob,
+                    request_size,
+                    1 if request_truncated else 0,
+                    upstream_blob,
+                    upstream_size,
+                    1 if upstream_truncated else 0,
+                    upstream_response_blob,
+                    upstream_response_size,
+                    1 if upstream_response_truncated else 0,
+                    response_blob,
+                    response_size,
+                    1 if response_truncated else 0,
+                ),
+            )
         conn.commit()
+        if inserted_bytes and self.content_max_total_bytes > 0:
+            self._content_total_bytes += inserted_bytes
+            if self._content_total_bytes > self.content_max_total_bytes:
+                self._prune_records_conn(conn)
+                conn.commit()
 
     def flush(self, timeout: float = 5.0) -> None:
         if not self.enabled or self._closed:
@@ -550,6 +760,11 @@ class StatsStore(StatsQueryMixin):
         token_label: str = "legacy",
         ts: float | None = None,
         request_id: str = "",
+        reasoning_effort: str = "",
+        request_body: str = "",
+        upstream_request_body: str = "",
+        upstream_response_body: str = "",
+        response_body: str = "",
     ) -> dict[str, Any]:
         event_ts = ts if ts is not None else time.time()
         day, month = local_day_month(event_ts)
@@ -590,6 +805,7 @@ class StatsStore(StatsQueryMixin):
             "outcome": resolved_outcome,
             "usage_reported": 1 if usage.has_usage else 0,
             "error_type": str(error_type or ""),
+            "reasoning_effort": str(reasoning_effort or "").strip().lower()[:64],
             "duration_ms": max(0, int(duration_ms)),
             "ttft_ms": max(0, int(usage.ttft_ms)),
             "input_tokens": max(0, int(usage.input_tokens)),
@@ -622,7 +838,15 @@ class StatsStore(StatsQueryMixin):
 
         if self.enabled and not self._closed:
             try:
-                self._queue.put_nowait(event)
+                queued = dict(event)
+                if self.record_content:
+                    queued["_request_body"] = request_body
+                    queued["_upstream_request_body"] = upstream_request_body
+                    queued["_upstream_response_body"] = (
+                        upstream_response_body
+                    )
+                    queued["_response_body"] = response_body
+                self._queue.put_nowait(queued)
             except queue.Full:
                 LOG.warning("usage stats queue full; dropping event")
         return event

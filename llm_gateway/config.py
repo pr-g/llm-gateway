@@ -140,6 +140,58 @@ class Config:
         self.stats_retention_days = max(
             1, int(stats_cfg.get("retention_days", 180) or 180)
         )
+        records_cfg = (
+            stats_cfg.get("records")
+            if isinstance(stats_cfg.get("records"), dict)
+            else {}
+        )
+        self.stats_record_content = bool(
+            records_cfg.get(
+                "enabled",
+                stats_cfg.get("record_content", True),
+            )
+        )
+        self.stats_content_retention_days = max(
+            1,
+            int(
+                records_cfg.get("retention_days")
+                or stats_cfg.get("content_retention_days")
+                or 30
+            ),
+        )
+        try:
+            self.stats_content_max_bytes = max(
+                0,
+                int(
+                    records_cfg.get("max_bytes")
+                    if records_cfg.get("max_bytes") is not None
+                    else 2 * 1024 * 1024
+                ),
+            )
+        except (TypeError, ValueError):
+            self.stats_content_max_bytes = 2 * 1024 * 1024
+        try:
+            self.stats_content_max_rows = max(
+                0,
+                int(
+                    records_cfg.get("max_rows")
+                    if records_cfg.get("max_rows") is not None
+                    else 2000
+                ),
+            )
+        except (TypeError, ValueError):
+            self.stats_content_max_rows = 2000
+        try:
+            self.stats_content_max_total_bytes = max(
+                0,
+                int(
+                    records_cfg.get("max_total_bytes")
+                    if records_cfg.get("max_total_bytes") is not None
+                    else 5 * 1024 * 1024 * 1024
+                ),
+            )
+        except (TypeError, ValueError):
+            self.stats_content_max_total_bytes = 5 * 1024 * 1024 * 1024
         logging_cfg = (
             raw.get("logging") if isinstance(raw.get("logging"), dict) else {}
         )

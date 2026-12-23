@@ -95,6 +95,7 @@ def build_codex_catalog(
                 entry[key] = messages
                 continue
             entry[key] = copy.deepcopy(value)
+        entry.pop("effort", None)
         entry["slug"] = slug
         visibility = str(item.get("visibility") or "list").strip()
         entry["visibility"] = visibility or "list"
