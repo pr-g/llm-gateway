@@ -1,5 +1,5 @@
 a { color: var(--accent); text-decoration: none; }
-.wrap { max-width: 1440px; margin: 0 auto; padding: 20px 20px 48px; }
+.wrap { max-width: 1440px; margin: 0 auto; padding: 0 20px 48px; }
 .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .title h1 { margin: 0; font-size: 20px; letter-spacing: -.01em; }
 .title .sub { margin-top: 3px; color: var(--muted); font-size: 12px; }
@@ -37,6 +37,7 @@ a { color: var(--accent); text-decoration: none; }
   padding: 5px; background: var(--panel); border: 1px solid var(--border);
   border-radius: 12px; width: fit-content; box-shadow: var(--shadow);
 }
+.page-shell-header .nav { margin: 10px 0 0; }
 .nav a { color: var(--muted); padding: 6px 11px; border-radius: 8px; font-size: 13px; }
 .nav a:hover { color: var(--accent); }
 .nav a.active { color: var(--accent); background: var(--accent-soft); font-weight: 600; }

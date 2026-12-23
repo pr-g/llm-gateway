@@ -12,12 +12,13 @@
 </head>
 <body>
 <div class="wrap">
-  <div class="topbar">
-    <div class="title">
-      <h1 data-i18n="docTitle">LLM Gateway 用量看板</h1>
-      <div class="sub" id="subtitle" data-i18n="loading">加载中…</div>
-    </div>
-    <div class="controls">
+  <header class="page-shell-header">
+    <div class="topbar">
+      <div class="title">
+        <h1 data-i18n="docTitle">LLM Gateway 用量看板</h1>
+        <div class="sub" id="subtitle" data-i18n="loading">加载中…</div>
+      </div>
+      <div class="controls">
       <div class="seg" id="rangeSeg">
         <button data-range="today" class="active" data-i18n="range.today">今日</button>
         <button data-range="7d" data-i18n="range.7d">近 7 天</button>
@@ -72,6 +73,7 @@
     <a href="/admin/system" data-i18n="nav.system">系统信息</a>
     <a href="/admin/api-keys" data-i18n="nav.apiKeys">申请 API Key</a>
   </nav>
+  </header>
 
   <div class="grid kpis" id="kpis"></div>
 

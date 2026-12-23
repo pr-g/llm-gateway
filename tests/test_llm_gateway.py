@@ -6178,6 +6178,7 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertIn("@supports not selector(::-webkit-scrollbar)", theme_css)
         self.assertIn("--on-accent", theme_css)
         self.assertIn(":focus-visible", theme_css)
+        self.assertIn("position: sticky; top: 0; z-index: 20;", theme_css)
         self.assertIn("overscroll-behavior-x: contain", admin_css)
         self.assertNotIn("overscroll-behavior: contain", admin_css)
         self.assertIn("scrollbar-gutter: stable", admin_css)
@@ -6210,6 +6211,7 @@ class EndToEndGatewayTests(unittest.TestCase):
             )
             self.assertIn('id="langSeg"', page)
             self.assertIn('id="themeToggle"', page)
+            self.assertIn('class="page-shell-header"', page)
             self.assertIn(':root[data-theme="dark"]', theme_css)
             self.assertIn('theme-icon-moon', page)
             self.assertIn('theme-icon-sun', page)
@@ -6514,6 +6516,7 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertIn('id="themeToggle"', dashboard)
         self.assertIn('class="table-scroll table-scroll-daily"', dashboard)
         self.assertIn('class="table-scroll table-scroll-recent"', dashboard)
+        self.assertIn('class="page-shell-header"', dashboard)
         self.assertIn("scrollbar-gutter: stable", dashboard_css)
         self.assertIn("overscroll-behavior-x: contain", dashboard_css)
         self.assertIn("overflow: auto; max-height: 420px; overscroll-behavior-x: contain;", dashboard_css)
@@ -6521,7 +6524,16 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertIn("--popover-shadow", dashboard_css)
         self.assertIn("var(--on-accent)", dashboard_css)
         self.assertIn(".table-scroll-daily { max-height: 240px; }", dashboard_css)
-        self.assertIn(".table-scroll-recent { max-height: 420px;", dashboard_css)
+        self.assertIn(".table-scroll-recent { max-height: 440px;", dashboard_css)
+        self.assertIn(
+            ".table-scroll-recent th, .table-scroll-recent td { padding: 5px 8px; line-height: 1.1; }",
+            dashboard_css,
+        )
+        self.assertIn(
+            ".table-scroll-recent .btn.small { height: 24px; vertical-align: middle; }",
+            dashboard_css,
+        )
+        self.assertIn("position: sticky; top: 0; z-index: 20;", theme_css)
         self.assertIn(
             "refreshRecent && recentOpen ? fetchRecent() : Promise.resolve(null)",
             dashboard_js,

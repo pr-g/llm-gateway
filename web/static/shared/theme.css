@@ -94,3 +94,9 @@ body {
 .theme-icon-sun { display: none; }
 :root[data-theme="dark"] .theme-icon-sun { display: block; }
 :root[data-theme="dark"] .theme-icon-moon { display: none; }
+
+.page-shell-header {
+  position: sticky; top: 0; z-index: 20;
+  margin: 0 -20px 14px; padding: 14px 20px 10px;
+  background: var(--bg); border-bottom: 1px solid var(--border);
+}
