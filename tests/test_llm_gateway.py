@@ -31,9 +31,11 @@ STREAM_DELAY = 0.4
 
 sys.path.insert(0, str(SERVICE_DIR))
 from llm_gateway import catalog as gw_catalog  # noqa: E402
+from llm_gateway.api import admin as gw_admin  # noqa: E402
 from llm_gateway import config as gw_config  # noqa: E402
 from llm_gateway import model_sources as gw_model_sources  # noqa: E402
 from llm_gateway import pricing as gw_pricing  # noqa: E402
+from llm_gateway import pricing_sync as gw_pricing_sync  # noqa: E402
 from llm_gateway import protocols as gw_protocols  # noqa: E402
 from llm_gateway import proxy as gw_proxy  # noqa: E402
 from llm_gateway import providers as gw_providers  # noqa: E402
@@ -42,6 +44,9 @@ from llm_gateway import runtime as gw_runtime  # noqa: E402
 from llm_gateway import server as gw_server  # noqa: E402
 from llm_gateway import stats as gw_stats  # noqa: E402
 from llm_gateway.stats import payloads as gw_payloads  # noqa: E402
+
+# Keep the regular suite offline; remote pricing tests opt in explicitly.
+os.environ["LLM_GATEWAY_PRICING_REMOTE"] = "0"
 
 
 def _free_port() -> int:
@@ -6508,6 +6513,14 @@ class EndToEndGatewayTests(unittest.TestCase):
                 "adapter_label": "标准计价",
                 "adapter_summary": "",
                 "peak_multiplier": 1.0,
+                "rules": 0,
+                "rule_summary": "",
+                "rule_summary_zh": "",
+                "rule_summary_en": "",
+                "source": {"type": "local", "label": "本地配置"},
+                "source_type": "local",
+                "source_label": "本地配置",
+                "updated_at": 0.0,
             },
         )
 
@@ -7691,6 +7704,967 @@ class AccessControlTests(unittest.TestCase):
         stored_after_revoke = store_path.read_text(encoding="utf-8")
         self.assertNotIn(token, stored_after_revoke)
         self.assertIn("revoked_at", stored_after_revoke)
+
+
+class PricingSyncTests(unittest.TestCase):
+    LITELLM_MARKDOWN = """# DeepSeek Chat API Pricing
+
+| Provider | Model name | Input | Output | Cache read |
+|---|---|---|---|---|
+| DeepSeek | `deepseek-chat` | $0.28 | $0.42 | $0.028 |
+| Inference APIs | `inferenceapis/deepseek-chat` | $0.19 | $0.38 | $0.04 |
+"""
+
+    @staticmethod
+    def _provider(
+        provider_id: str,
+        base_url: str = "https://api.deepseek.com",
+        display_name: str = "",
+    ) -> dict:
+        return {
+            "id": provider_id,
+            "display_name": display_name or provider_id.title(),
+            "type": "http",
+            "prefix": f"{provider_id}/",
+            "strip_prefix": True,
+            "base_url": base_url,
+        }
+
+    def _config(
+        self,
+        root: Path,
+        providers: list[dict],
+        *,
+        pricing: dict | None = None,
+    ) -> gw_config.Config:
+        pricing_cfg: dict = {
+            "currency": "CNY",
+            "exchange_rates": {"USD": 7.2},
+            "remote": {"enabled": True},
+        }
+        for key, value in (pricing or {}).items():
+            pricing_cfg[key] = value
+        data = {
+            "model_cache_path": str(root / "models-cache.json"),
+            "codex_catalog_path": str(root / "models.llm.json"),
+            "providers": providers,
+            "stats": {"enabled": False, "pricing": pricing_cfg},
+        }
+        path = root / "config.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return gw_config.Config(path)
+
+    @staticmethod
+    def _deepseek_multiplier() -> dict:
+        return {
+            "when": {
+                "utc_days": {"in": ["mon", "tue", "wed", "thu", "fri"]},
+                "any": [
+                    {
+                        "all": [
+                            {"utc_hours": {"gte": "01:00"}},
+                            {"utc_hours": {"lt": "04:00"}},
+                        ]
+                    },
+                    {
+                        "all": [
+                            {"utc_hours": {"gte": "06:00"}},
+                            {"utc_hours": {"lt": "10:00"}},
+                        ]
+                    },
+                ],
+                "not": {"holiday": {"equals": "CN"}},
+            },
+            "factor": 2,
+        }
+
+    def _deepseek_shard(
+        self,
+        price: float = 0.15,
+        output: float = 0.6,
+        cache_read: float = 0.003,
+    ) -> dict:
+        return {
+            "id": "deepseek",
+            "name": "DeepSeek",
+            "models": {
+                "deepseek-flash": {
+                    "id": "deepseek-flash",
+                    "canonical_id": "deepseek/deepseek-v4.1-flash-1214",
+                    "limit": {"context": 1048576, "output": 393216},
+                    "cost": {
+                        "text": {
+                            "input": {
+                                "price": price,
+                                "cache": {"read": cache_read},
+                            },
+                            "output": {"price": output},
+                        },
+                        "multipliers": [self._deepseek_multiplier()],
+                    },
+                }
+            },
+        }
+
+    @staticmethod
+    def _index_payload(
+        provider_ids: list[str], hash_value: str = "hash-1"
+    ) -> dict:
+        return {
+            "providers": {
+                provider_id: {
+                    "id": provider_id,
+                    "name": provider_id.title(),
+                    "doc": f"https://docs.example/{provider_id}",
+                    "hash": hash_value,
+                }
+                for provider_id in provider_ids
+            }
+        }
+
+    @staticmethod
+    def _fetch_result(
+        payload: object | None = None,
+        *,
+        etag: str = "",
+        status: int = 200,
+        not_modified: bool = False,
+    ) -> gw_model_sources.FetchResult:
+        return gw_model_sources.FetchResult(
+            url="https://example.test",
+            body=json.dumps(payload) if payload is not None else "",
+            status=status,
+            etag=etag,
+            last_modified="",
+            not_modified=not_modified,
+        )
+
+    def _syncer_with_deepseek_shard(
+        self,
+        config: gw_config.Config,
+        shard: dict,
+        hash_value: str = "hash-1",
+        now: float = 1000.0,
+    ) -> gw_pricing_sync.PricingSyncer:
+        syncer = gw_pricing_sync.PricingSyncer(config)
+        syncer.index = {
+            "etag": "idx-1",
+            "last_modified": "",
+            "checked_at": now,
+            "error_at": 0.0,
+            "providers": {
+                "deepseek": {
+                    "id": "deepseek",
+                    "name": "DeepSeek",
+                    "doc": "https://docs.example/deepseek",
+                    "hash": hash_value,
+                }
+            },
+        }
+        syncer.providers = {
+            "deepseek": {
+                "hash": hash_value,
+                "etag": "shard-1",
+                "last_modified": "",
+                "checked_at": now,
+                "error_at": 0.0,
+                "error_hash": "",
+                "models": gw_pricing_sync.PricingSyncer._normalize_provider_shard(
+                    shard
+                ),
+            }
+        }
+        syncer._provider_map_cache.clear()
+        return syncer
+
+    def test_models_dev_provider_mapping_mainstream(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            providers = [
+                self._provider("deepseek"),
+                self._provider(
+                    "moonshot", "https://api.moonshot.ai/v1"
+                ),
+                self._provider("kimi", "https://api.moonshot.cn/v1"),
+                self._provider(
+                    "gemini",
+                    "https://generativelanguage.googleapis.com/v1beta",
+                ),
+                self._provider(
+                    "vertex",
+                    "https://us-central1-aiplatform.googleapis.com/v1",
+                ),
+                self._provider(
+                    "qwen",
+                    "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                ),
+                self._provider(
+                    "alibaba",
+                    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                    "Alibaba",
+                ),
+                self._provider(
+                    "glm", "https://open.bigmodel.cn/api/paas/v4"
+                ),
+                self._provider("zhipu", "https://api.z.ai/api/paas/v4"),
+                self._provider("minimax", "https://api.minimax.io/v1"),
+                self._provider(
+                    "minimax-cn", "https://api.minimax.cn/v1"
+                ),
+                self._provider(
+                    "openrouter", "https://openrouter.ai/api/v1"
+                ),
+                self._provider(
+                    "custom-provider", "https://example.invalid/v1"
+                ),
+            ]
+            config = self._config(
+                root,
+                providers,
+                pricing={
+                    "remote": {
+                        "enabled": True,
+                        "providers": {"custom-provider": "deepseek"},
+                    }
+                },
+            )
+            syncer = gw_pricing_sync.PricingSyncer(config)
+            syncer.index = {
+                "providers": self._index_payload(
+                    [
+                        "deepseek",
+                        "moonshotai",
+                        "moonshotai-cn",
+                        "google",
+                        "google-vertex",
+                        "alibaba",
+                        "alibaba-cn",
+                        "zhipuai",
+                        "zai",
+                        "minimax",
+                        "minimax-cn",
+                        "openrouter",
+                    ]
+                )["providers"]
+            }
+            syncer._provider_map_cache.clear()
+            resolved = {
+                provider.id: syncer._resolve_dev_provider_id(provider)
+                for provider in config.providers
+            }
+            self.assertEqual(
+                resolved,
+                {
+                    "deepseek": "deepseek",
+                    "moonshot": "moonshotai",
+                    "kimi": "moonshotai-cn",
+                    "gemini": "google",
+                    "vertex": "google-vertex",
+                    "qwen": "alibaba-cn",
+                    "alibaba": "alibaba",
+                    "glm": "zhipuai",
+                    "zhipu": "zai",
+                    "minimax": "minimax",
+                    "minimax-cn": "minimax-cn",
+                    "openrouter": "openrouter",
+                    "custom-provider": "deepseek",
+                },
+            )
+
+    def test_models_dev_cache_conditional_and_disk_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config = self._config(root, [self._provider("deepseek")])
+            index_payload = self._index_payload(["deepseek"], "h1")
+            index_mock = mock.Mock(
+                return_value=self._fetch_result(
+                    index_payload, etag="idx-1"
+                )
+            )
+            shard_mock = mock.Mock(
+                return_value=self._fetch_result(
+                    self._deepseek_shard(0.15), etag="shard-1"
+                )
+            )
+            litellm_mock = mock.Mock(
+                side_effect=AssertionError("shard model must not fall back")
+            )
+            with (
+                mock.patch.object(
+                    gw_pricing_sync,
+                    "fetch_models_dev_index",
+                    index_mock,
+                ),
+                mock.patch.object(
+                    gw_pricing_sync,
+                    "fetch_models_dev_provider_shard",
+                    shard_mock,
+                ),
+                mock.patch.object(
+                    gw_pricing_sync,
+                    "fetch_litellm_markdown_result",
+                    litellm_mock,
+                ),
+            ):
+                syncer = gw_pricing_sync.PricingSyncer(config)
+                snapshot = syncer.refresh(
+                    {"deepseek": ["deepseek/deepseek-flash"]}
+                )
+                self.assertEqual(snapshot["error"], "")
+                self.assertEqual(
+                    snapshot["providers"]["deepseek"]["model_count"], 1
+                )
+                self.assertEqual(index_mock.call_count, 1)
+                self.assertEqual(shard_mock.call_count, 1)
+                self.assertEqual(index_mock.call_args.kwargs["etag"], "")
+                self.assertEqual(shard_mock.call_args.kwargs["etag"], "")
+                entries = syncer.pricing_entries()["deepseek"]
+                self.assertEqual(entries["deepseek-flash"]["input"], 0.15)
+                self.assertEqual(
+                    entries["deepseek-flash"]["source"]["type"],
+                    "models_dev",
+                )
+                syncer.refresh({"deepseek": ["deepseek/deepseek-flash"]})
+                self.assertEqual(index_mock.call_count, 1)
+                self.assertEqual(shard_mock.call_count, 1)
+                self.assertTrue(config.pricing_cache_path)
+                self.assertTrue(Path(config.pricing_cache_path).is_file())
+
+            with (
+                mock.patch.object(
+                    gw_pricing_sync,
+                    "fetch_models_dev_index",
+                    index_mock,
+                ),
+                mock.patch.object(
+                    gw_pricing_sync,
+                    "fetch_models_dev_provider_shard",
+                    shard_mock,
+                ),
+                mock.patch.object(
+                    gw_pricing_sync,
+                    "fetch_litellm_markdown_result",
+                    litellm_mock,
+                ),
+            ):
+                reloaded = gw_pricing_sync.PricingSyncer(config)
+                self.assertEqual(
+                    reloaded.pricing_entries()["deepseek"][
+                        "deepseek-flash"
+                    ]["input"],
+                    0.15,
+                )
+                index_payload2 = self._index_payload(["deepseek"], "h2")
+                index_mock.return_value = self._fetch_result(
+                    index_payload2, etag="idx-2"
+                )
+                shard_mock.return_value = self._fetch_result(
+                    self._deepseek_shard(0.20), etag="shard-2"
+                )
+                reloaded.refresh(
+                    {"deepseek": ["deepseek/deepseek-flash"]}, manual=True
+                )
+                self.assertEqual(index_mock.call_args.kwargs["etag"], "idx-1")
+                self.assertEqual(
+                    shard_mock.call_args.kwargs["etag"], "shard-1"
+                )
+                self.assertEqual(
+                    reloaded.pricing_entries()["deepseek"][
+                        "deepseek-flash"
+                    ]["input"],
+                    0.20,
+                )
+                index_mock.return_value = self._fetch_result(
+                    status=304, etag="idx-2", not_modified=True
+                )
+                shard_mock.return_value = self._fetch_result(
+                    status=304, etag="shard-2", not_modified=True
+                )
+                snapshot = reloaded.refresh(
+                    {"deepseek": ["deepseek/deepseek-flash"]}, manual=True
+                )
+                self.assertEqual(snapshot["error"], "")
+                self.assertEqual(
+                    reloaded.pricing_entries()["deepseek"][
+                        "deepseek-flash"
+                    ]["input"],
+                    0.20,
+                )
+
+    def test_models_dev_multiplier_rules_override_local_pricing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config = self._config(
+                root,
+                [self._provider("deepseek")],
+                pricing={
+                    "models": {
+                        "deepseek/deepseek-flash": {
+                            "input": 100.0,
+                            "output": 200.0,
+                        },
+                        "deepseek/deepseek-legacy": {
+                            "input": 9.0,
+                            "output": 18.0,
+                        },
+                    },
+                    "adapters": {
+                        "deepseek": {
+                            "type": "weekday_peak",
+                            "windows": [
+                                {
+                                    "start": "00:00",
+                                    "end": "23:59",
+                                    "multiplier": 5.0,
+                                }
+                            ],
+                        }
+                    },
+                },
+            )
+            syncer = self._syncer_with_deepseek_shard(
+                config, self._deepseek_shard(0.15)
+            )
+            table = gw_pricing.PricingTable(
+                config.pricing_config, syncer.pricing_entries()
+            )
+            price = table.lookup(
+                "deepseek",
+                "deepseek/deepseek-flash",
+                "deepseek-flash",
+            )
+            assert price is not None
+            self.assertEqual(price.input_per_m, 0.15)
+            self.assertEqual(price.output_per_m, 0.6)
+            self.assertEqual(price.currency, "USD")
+            self.assertEqual(price.source["type"], "models_dev")
+            self.assertFalse(price.rate.apply_adapter)
+            self.assertEqual(price.peak_multiplier, 2.0)
+            self.assertEqual(
+                gw_pricing.describe_pricing_rules(
+                    price.rate.rules, "zh"
+                ),
+                "峰时 ×2（周一至周五，01:00–04:00、06:00–10:00 UTC，"
+                "CN 节假日除外）",
+            )
+
+            metrics = gw_stats.UsageMetrics(
+                input_tokens=1_000_000,
+                uncached_input_tokens=1_000_000,
+                total_tokens=1_000_000,
+            )
+
+            def cost_at(*args: int) -> float:
+                moment = datetime.datetime(
+                    *args, tzinfo=datetime.timezone.utc
+                )
+                return table.calculate(
+                    "deepseek",
+                    "deepseek/deepseek-flash",
+                    "deepseek-flash",
+                    metrics,
+                    ts=moment.timestamp(),
+                )[0]
+
+            self.assertAlmostEqual(cost_at(2026, 12, 21, 2, 0), 2.16)
+            self.assertAlmostEqual(cost_at(2026, 12, 21, 5, 0), 1.08)
+            self.assertAlmostEqual(cost_at(2026, 10, 1, 2, 0), 1.08)
+            legacy = table.lookup(
+                "deepseek",
+                "deepseek/deepseek-legacy",
+                "deepseek-legacy",
+            )
+            assert legacy is not None
+            self.assertEqual(legacy.input_per_m, 9.0)
+            self.assertEqual(legacy.currency, "CNY")
+            self.assertEqual(legacy.source["type"], "local")
+
+    def test_litellm_hours_boundaries_and_off_peak_rules(self) -> None:
+        self.assertEqual(
+            gw_model_sources._litellm_hours_condition("14:00-00:00"),
+            {"utc_hours": {"gte": "14:00"}},
+        )
+        self.assertEqual(
+            gw_model_sources._litellm_hours_condition("22:00-02:00"),
+            {
+                "any": [
+                    {"utc_hours": {"gte": "22:00"}},
+                    {"utc_hours": {"lt": "02:00"}},
+                ]
+            },
+        )
+
+        def table_for(hours: str) -> gw_pricing.PricingTable:
+            entry = {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "off_peak_pricing": {
+                    "input_cost_per_token": 0.5e-6,
+                    "output_cost_per_token": 1e-6,
+                    "hours_utc": hours,
+                },
+            }
+            pricing_entry = gw_model_sources.to_pricing_entry(
+                gw_model_sources.normalize_litellm_entry(entry)
+            )
+            assert pricing_entry is not None
+            return gw_pricing.PricingTable(
+                {"currency": "USD", "exchange_rates": {"USD": 1.0}},
+                {"deepseek": {"deepseek-chat": pricing_entry}},
+            )
+
+        metrics = gw_stats.UsageMetrics(
+            input_tokens=1_000_000,
+            uncached_input_tokens=1_000_000,
+            total_tokens=1_000_000,
+        )
+        table = table_for("14:00-00:00")
+
+        def cost_at(table: gw_pricing.PricingTable, hour: int) -> float:
+            moment = datetime.datetime(
+                2026, 12, 21, hour, 0, tzinfo=datetime.timezone.utc
+            )
+            return table.calculate(
+                "deepseek",
+                "deepseek/deepseek-chat",
+                "deepseek-chat",
+                metrics,
+                ts=moment.timestamp(),
+            )[0]
+
+        self.assertAlmostEqual(cost_at(table, 13), 1.0)
+        self.assertAlmostEqual(cost_at(table, 14), 0.5)
+        self.assertAlmostEqual(cost_at(table, 23), 0.5)
+        overnight = table_for("22:00-02:00")
+        self.assertAlmostEqual(cost_at(overnight, 23), 0.5)
+        self.assertAlmostEqual(cost_at(overnight, 1), 0.5)
+        self.assertAlmostEqual(cost_at(overnight, 2), 1.0)
+
+    def test_litellm_fallback_cap_manual_and_provider_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config = self._config(
+                root,
+                [self._provider("deepseek")],
+                pricing={
+                    "remote": {
+                        "enabled": True,
+                        "litellm_fallback": True,
+                        "litellm_max_models": 2,
+                    }
+                },
+            )
+            syncer = self._syncer_with_deepseek_shard(
+                config, self._deepseek_shard()
+            )
+            calls: list[str] = []
+
+            def fake_fetch(
+                model_id: str, **kwargs: object
+            ) -> gw_model_sources.FetchResult:
+                calls.append(model_id)
+                return gw_model_sources.FetchResult(
+                    url=f"https://models.litellm.ai/models/{model_id}.md",
+                    body=self.LITELLM_MARKDOWN,
+                    etag=f"etag-{model_id}",
+                )
+
+            with mock.patch.object(
+                gw_pricing_sync.time, "time", return_value=1001.0
+            ), mock.patch.object(
+                gw_pricing_sync,
+                "fetch_litellm_markdown_result",
+                side_effect=fake_fetch,
+            ):
+                snapshot = syncer.refresh(
+                    {
+                        "deepseek": [
+                            "deepseek/deepseek-flash",
+                            "deepseek/deepseek-chat",
+                            "deepseek/deepseek-reasoner",
+                            "deepseek/deepseek-coder",
+                        ]
+                    }
+                )
+                self.assertEqual(
+                    calls, ["deepseek-chat", "deepseek-reasoner"]
+                )
+                self.assertEqual(snapshot["model_fallback_count"], 2)
+                self.assertNotIn(
+                    "deepseek:deepseek-coder",
+                    snapshot["model_fallbacks"],
+                )
+                entries = syncer.pricing_entries()["deepseek"]
+                self.assertEqual(entries["deepseek-chat"]["input"], 0.28)
+                self.assertEqual(
+                    entries["deepseek-chat"]["source"]["type"], "litellm"
+                )
+                self.assertNotEqual(entries["deepseek-chat"]["input"], 0.19)
+
+            with mock.patch.object(
+                gw_pricing_sync.time, "time", return_value=1002.0
+            ), mock.patch.object(
+                gw_pricing_sync,
+                "fetch_models_dev_index",
+                return_value=self._fetch_result(
+                    status=304, etag="idx-1", not_modified=True
+                ),
+            ), mock.patch.object(
+                gw_pricing_sync,
+                "fetch_models_dev_provider_shard",
+                return_value=self._fetch_result(
+                    status=304, etag="shard-1", not_modified=True
+                ),
+            ), mock.patch.object(
+                gw_pricing_sync,
+                "fetch_litellm_markdown_result",
+                side_effect=fake_fetch,
+            ):
+                snapshot = syncer.refresh(
+                    {
+                        "deepseek": [
+                            "deepseek/deepseek-flash",
+                            "deepseek/deepseek-chat",
+                            "deepseek/deepseek-reasoner",
+                            "deepseek/deepseek-coder",
+                        ]
+                    },
+                    manual=True,
+                )
+                self.assertIn("deepseek-coder", calls)
+                self.assertIn(
+                    "deepseek:deepseek-coder",
+                    snapshot["model_fallbacks"],
+                )
+                self.assertEqual(snapshot["model_fallback_count"], 3)
+
+    def test_litellm_fallback_negative_and_error_ttls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config = self._config(
+                root,
+                [self._provider("deepseek")],
+                pricing={"remote": {"enabled": True}},
+            )
+            shard = self._deepseek_shard()
+            shard["models"] = {}
+            syncer = self._syncer_with_deepseek_shard(config, shard)
+            calls: list[str] = []
+
+            def fake_fetch(
+                model_id: str, **kwargs: object
+            ) -> gw_model_sources.FetchResult | None:
+                calls.append(model_id)
+                if model_id == "deepseek-missing":
+                    return gw_model_sources.FetchResult(
+                        url="https://models.litellm.ai/models/deepseek-missing.md",
+                        status=404,
+                    )
+                return None
+
+            def run(now: float) -> dict:
+                syncer.index["checked_at"] = now
+                syncer.providers["deepseek"]["checked_at"] = now
+                with mock.patch.object(
+                    gw_pricing_sync.time, "time", return_value=now
+                ), mock.patch.object(
+                    gw_pricing_sync,
+                    "fetch_litellm_markdown_result",
+                    side_effect=fake_fetch,
+                ):
+                    return syncer.refresh(
+                        {"deepseek": ["deepseek/deepseek-missing"]}
+                    )
+
+            snapshot = run(1000.0)
+            self.assertEqual(calls, ["deepseek-missing"])
+            self.assertTrue(
+                snapshot["model_fallbacks"]["deepseek:deepseek-missing"][
+                    "not_found"
+                ]
+            )
+            run(1000.0 + 3600)
+            self.assertEqual(calls, ["deepseek-missing"])
+            run(1000.0 + 25 * 3600)
+            self.assertEqual(calls, ["deepseek-missing", "deepseek-missing"])
+
+            calls.clear()
+            syncer.models.clear()
+
+            def run_error(now: float) -> dict:
+                syncer.index["checked_at"] = now
+                syncer.providers["deepseek"]["checked_at"] = now
+                with mock.patch.object(
+                    gw_pricing_sync.time, "time", return_value=now
+                ), mock.patch.object(
+                    gw_pricing_sync,
+                    "fetch_litellm_markdown_result",
+                    side_effect=fake_fetch,
+                ):
+                    return syncer.refresh(
+                        {"deepseek": ["deepseek/deepseek-error"]}
+                    )
+
+            snapshot = run_error(2000.0)
+            self.assertEqual(calls, ["deepseek-error"])
+            self.assertTrue(
+                snapshot["model_fallbacks"]["deepseek:deepseek-error"][
+                    "error"
+                ]
+            )
+            run_error(2000.0 + 600)
+            self.assertEqual(calls, ["deepseek-error"])
+            run_error(2000.0 + 31 * 60)
+            self.assertEqual(calls, ["deepseek-error", "deepseek-error"])
+
+    def test_litellm_fallback_cache_is_provider_scoped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config = self._config(
+                root,
+                [
+                    self._provider("deepseek"),
+                    self._provider(
+                        "alias",
+                        "https://api.deepseek.com",
+                        "DeepSeek",
+                    ),
+                ],
+                pricing={
+                    "remote": {
+                        "enabled": True,
+                        "providers": {"alias": "deepseek"},
+                    }
+                },
+            )
+            shard = self._deepseek_shard()
+            shard["models"] = {}
+            syncer = self._syncer_with_deepseek_shard(config, shard)
+            calls: list[str] = []
+
+            def fake_fetch(
+                model_id: str, **kwargs: object
+            ) -> gw_model_sources.FetchResult:
+                calls.append(model_id)
+                return gw_model_sources.FetchResult(
+                    url=f"https://models.litellm.ai/models/{model_id}.md",
+                    body=self.LITELLM_MARKDOWN,
+                )
+
+            with mock.patch.object(
+                gw_pricing_sync.time, "time", return_value=1001.0
+            ), mock.patch.object(
+                gw_pricing_sync,
+                "fetch_litellm_markdown_result",
+                side_effect=fake_fetch,
+            ):
+                snapshot = syncer.refresh(
+                    {
+                        "deepseek": ["deepseek/deepseek-chat"],
+                        "alias": ["alias/deepseek-chat"],
+                    }
+                )
+            self.assertEqual(calls, ["deepseek-chat", "deepseek-chat"])
+            self.assertIn(
+                "deepseek:deepseek-chat", snapshot["model_fallbacks"]
+            )
+            self.assertIn(
+                "alias:deepseek-chat", snapshot["model_fallbacks"]
+            )
+            entries = syncer.pricing_entries()
+            self.assertEqual(
+                entries["deepseek"]["deepseek-chat"]["input"], 0.28
+            )
+            self.assertEqual(
+                entries["alias"]["deepseek-chat"]["source"]["provider"],
+                "alias",
+            )
+
+    def test_catalog_sync_applies_remote_pricing_to_stats_and_admin(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config = self._config(
+                root,
+                [
+                    {
+                        "id": "deepseek",
+                        "display_name": "DeepSeek",
+                        "type": "http",
+                        "prefix": "deepseek/",
+                        "strip_prefix": True,
+                        "base_url": "http://127.0.0.1:1",
+                        "models": [
+                            {
+                                "id": "deepseek-flash",
+                                "context_window": 128000,
+                                "max_output_tokens": 8192,
+                            }
+                        ],
+                    }
+                ],
+                pricing={
+                    "models": {
+                        "deepseek/deepseek-flash": {
+                            "input": 100.0,
+                            "output": 200.0,
+                        }
+                    }
+                },
+            )
+            stats = gw_stats.StatsStore(
+                db_path=root / "usage.db",
+                pricing=config.pricing,
+                enabled=False,
+            )
+            index_payload = self._index_payload(["deepseek"], "h1")
+            with (
+                mock.patch.object(
+                    gw_pricing_sync,
+                    "fetch_models_dev_index",
+                    return_value=self._fetch_result(
+                        index_payload, etag="idx-1"
+                    ),
+                ),
+                mock.patch.object(
+                    gw_pricing_sync,
+                    "fetch_models_dev_provider_shard",
+                    return_value=self._fetch_result(
+                        self._deepseek_shard(0.15), etag="shard-1"
+                    ),
+                ),
+                mock.patch.object(
+                    gw_pricing_sync,
+                    "fetch_litellm_markdown_result",
+                    side_effect=AssertionError("unexpected fallback"),
+                ),
+                mock.patch.object(
+                    gw_catalog.CatalogSyncer,
+                    "_fetch_json",
+                    return_value=(None, "", "", False),
+                ),
+            ):
+                syncer = gw_catalog.CatalogSyncer(config, stats=stats)
+                catalog = syncer.sync(force=True, manual=True)
+            self.assertEqual(
+                [item["slug"] for item in catalog["models"]],
+                ["deepseek/deepseek-flash"],
+            )
+            self.assertIsNot(stats.pricing, config.pricing)
+            resolved = stats.pricing.lookup(
+                "deepseek",
+                "deepseek/deepseek-flash",
+                "deepseek-flash",
+            )
+            assert resolved is not None
+            self.assertEqual(resolved.input_per_m, 0.15)
+            self.assertEqual(resolved.currency, "USD")
+            self.assertEqual(resolved.source["type"], "models_dev")
+
+            off_peak_ts = datetime.datetime(
+                2026, 12, 19, 5, 0, tzinfo=datetime.timezone.utc
+            ).timestamp()
+            event = stats.record(
+                provider="deepseek",
+                canonical_model="deepseek/deepseek-flash",
+                upstream_model="deepseek-flash",
+                route="/v1/responses",
+                client="test",
+                status=200,
+                duration_ms=1,
+                metrics=gw_stats.UsageMetrics(
+                    input_tokens=1_000_000,
+                    uncached_input_tokens=1_000_000,
+                    total_tokens=1_000_000,
+                ),
+                ts=off_peak_ts,
+            )
+            self.assertAlmostEqual(event["cost"], 1.08, places=8)
+
+            overview = gw_admin.build_admin_overview(
+                config, syncer, stats
+            )
+            model = next(
+                item
+                for item in overview["models"]
+                if item["slug"] == "deepseek/deepseek-flash"
+            )
+            pricing = model["pricing"]
+            assert pricing is not None
+            self.assertEqual(pricing["currency"], "USD")
+            self.assertEqual(pricing["source_type"], "models_dev")
+            self.assertEqual(pricing["source_label"], "models.dev")
+            self.assertIn(
+                "峰时 ×2",
+                pricing["rule_summary_zh"],
+            )
+            self.assertIn(
+                "Peak ×2",
+                pricing["rule_summary_en"],
+            )
+            self.assertGreater(pricing["updated_at"], 0)
+            self.assertEqual(
+                overview["pricing"]["providers"]["deepseek"][
+                    "model_count"
+                ],
+                1,
+            )
+
+    def test_config_remote_pricing_options(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "config.json"
+            base = {
+                "model_cache_path": str(root / "models-cache.json"),
+                "providers": [self._provider("deepseek")],
+                "stats": {"pricing": {}},
+            }
+            path.write_text(json.dumps(base), encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                default = gw_config.Config(path)
+            self.assertTrue(default.pricing_remote_enabled)
+            self.assertTrue(default.pricing_litellm_fallback)
+            self.assertEqual(default.pricing_litellm_max_models, 8)
+            self.assertEqual(
+                Path(default.pricing_cache_path),
+                root / "pricing-cache.json",
+            )
+
+            configured = copy.deepcopy(base)
+            configured["stats"]["pricing"]["remote"] = {
+                "enabled": False,
+                "litellm_fallback": False,
+                "litellm_max_models": 3,
+                "cache_path": str(root / "custom-pricing-cache.json"),
+                "providers": {"Kimi": "moonshotai-cn"},
+            }
+            path.write_text(json.dumps(configured), encoding="utf-8")
+            config = gw_config.Config(path)
+            self.assertFalse(config.pricing_remote_enabled)
+            self.assertFalse(config.pricing_litellm_fallback)
+            self.assertEqual(config.pricing_litellm_max_models, 3)
+            self.assertEqual(
+                Path(config.pricing_cache_path),
+                root / "custom-pricing-cache.json",
+            )
+            self.assertEqual(
+                config.pricing_provider_map,
+                {"kimi": "moonshotai-cn"},
+            )
+
+            env_only = copy.deepcopy(base)
+            env_only["pricing_litellm_fallback"] = True
+            path.write_text(json.dumps(env_only), encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "LLM_GATEWAY_PRICING_REMOTE": "0",
+                    "LLM_GATEWAY_PRICING_LITELLM": "0",
+                },
+                clear=True,
+            ):
+                config = gw_config.Config(path)
+            self.assertFalse(config.pricing_remote_enabled)
+            self.assertTrue(config.pricing_litellm_fallback)
 
 
 if __name__ == "__main__":

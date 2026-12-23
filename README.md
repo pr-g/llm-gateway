@@ -104,7 +104,7 @@ quota evaluation, and analytics live under `stats/`.
 | `POST /v1/chat/completions` | OpenAI Chat Completions forwarding |
 | `GET /v1/models` | Aggregated canonical `<provider>/<model>` list |
 | `GET /v1/model_catalog.json` | Aggregated Codex model catalog |
-| `POST /api/models/refresh` | Refresh the running gateway's model catalog |
+| `POST /api/models/refresh` | Refresh the running gateway's model catalog and remote pricing |
 | `GET /api/stats/*` | Summary, trends, models, daily data, recent calls, quotas, storage |
 | `GET /api/admin/overview` | Non-sensitive data for admin pages |
 | `POST /api/access/apply` | Self-service API key issuance for allowlisted clients |
@@ -315,9 +315,10 @@ effort values are dropped unless `preserve_unknown_effort` is true:
 ```
 
 Model discovery is cached per provider at `model_cache_path`. Refresh supports `ETag` and
-`Last-Modified`; failed refreshes keep the last successful snapshot. Run
-`llm-gateway-service sync-models` to refresh immediately, then restart the Codex app-server
-or reopen the client when new models need to appear.
+`Last-Modified`; failed refreshes keep the last successful snapshot, and model sync also
+updates `pricing-cache.json` on demand. Run `llm-gateway-service sync-models` or the admin
+page's immediate update action to refresh the catalog, metadata, and pricing; restart the
+Codex app-server or reopen the client when new models need to appear.
 
 ## Cost, Quotas, and Storage
 
@@ -329,11 +330,50 @@ Pricing lives under `stats.pricing`:
   wildcard; supports `tiers` and `currency`.
 - `adapters`: provider-specific billing logic. The example uses `deepseek_weekday_peak`
   for weekday peak pricing.
-- Lookup prefers exact provider/model, then provider wildcards, bare model names, and
-  global fallbacks.
+- Lookup prefers `models.dev` provider pricing, then LiteLLM per-model pricing, then local
+  exact provider/model, provider wildcards, bare model names, and global fallbacks.
 
-After changing prices, recalculate retained history with `llm-gateway-service reprice-stats`.
-Filter by `provider=deepseek` when reconciling against DeepSeek's official bill.
+Mainstream providers sync remote pricing automatically, using `models.dev` first and
+falling back to LiteLLM only when a model is missing there. Prices stay in their original
+currency without conversion. Remote rules (peak/off-peak, tiers, multipliers) apply directly
+to matching models and take precedence over local prices and adapters. Configure behavior
+under `stats.pricing.remote`:
+
+```json
+{
+  "stats": {
+    "pricing": {
+      "remote": {
+        "enabled": true,
+        "litellm_fallback": true,
+        "litellm_max_models": 8,
+        "cache_path": "~/.local/state/llm-gateway/pricing-cache.json",
+        "providers": {"custom-deepseek": "deepseek"}
+      }
+    }
+  }
+}
+```
+
+- `models.dev` fetches `index.json` first and requests a provider shard only when its
+  `hash` changes, using `ETag` / `Last-Modified` conditionals. Failures retain the last
+  successful cache and local configuration.
+- Automatic LiteLLM fallback queries at most `litellm_max_models` missing models per
+  provider per cycle; manual refresh has no cap. 404 responses are cached for 24 hours and
+  network/service errors for 30 minutes.
+- `providers` explicitly maps a custom provider ID to a `models.dev` provider ID. Built-in
+  mappings cover DeepSeek, OpenAI, Anthropic, Google/Vertex, xAI, Moonshot/Kimi, Zhipu/Z.AI,
+  MiniMax, Alibaba/Qwen, OpenRouter, Groq, Mistral, Cohere, Cerebras, DeepInfra, Perplexity,
+  Volcengine, SiliconFlow, Together, Fireworks, Azure, and Bedrock.
+- Set `LLM_GATEWAY_PRICING_REMOTE=0` or `LLM_GATEWAY_PRICING_LITELLM=0` to disable remote
+  pricing or the LiteLLM fallback independently.
+- Scheduled sync, `llm-gateway-service sync-models`, and `POST /api/models/refresh`
+  atomically replace the live pricing table so new requests use updated prices immediately;
+  previously recorded historical costs are not recalculated automatically.
+
+Run `llm-gateway-service reprice-stats` when retained history should be recalculated with
+current prices. Filter by `provider=deepseek` when reconciling against DeepSeek's official
+bill.
 
 ### Quotas
 
@@ -534,7 +574,7 @@ llm-gateway-service status         # health check
 llm-gateway-service logs           # follow logs
 llm-gateway-service restart        # restart service
 llm-gateway-service deploy         # sync latest repo code and restart
-llm-gateway-service sync-models    # refresh model catalog
+llm-gateway-service sync-models    # refresh model catalog and pricing
 llm-gateway-service prune-stats    # remove stats beyond retention
 llm-gateway-service reprice-stats  # recalculate retained historical cost
 llm-gateway-service ui             # open dashboard

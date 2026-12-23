@@ -75,6 +75,11 @@
       "exchange_rates": {
         "USD": 7.2
       },
+      "remote": {
+        "enabled": true,
+        "litellm_fallback": true,
+        "litellm_max_models": 8
+      },
       "adapters": {
         "deepseek": {
           "type": "deepseek_weekday_peak"

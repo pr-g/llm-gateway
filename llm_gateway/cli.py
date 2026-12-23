@@ -69,7 +69,7 @@ def refresh_running_gateway(config: Config) -> dict[str, object] | None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=120) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except Exception:
         return None
@@ -176,14 +176,14 @@ def main() -> int:
         print(json.dumps({"repriced": updated}, ensure_ascii=False))
         return 0
 
-    syncer = CatalogSyncer(config)
+    syncer = CatalogSyncer(config, stats=stats)
     if args.sync_models:
         refreshed = refresh_running_gateway(config)
         if refreshed is not None:
             print(json.dumps(refreshed, ensure_ascii=False))
             stats.close()
             return 0
-        catalog = syncer.sync(force=True)
+        catalog = syncer.sync(force=True, manual=True)
         slugs = [
             str(item.get("slug"))
             for item in (catalog.get("models") or [])

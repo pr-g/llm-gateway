@@ -26,6 +26,38 @@ from .runtime import expand_path
 from .stats.quota import parse_quota_rules
 
 
+def _optional_bool(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+    return None
+
+
+def _resolve_bool_option(
+    *values: object,
+    default: bool,
+) -> bool:
+    for value in values:
+        parsed = _optional_bool(value)
+        if parsed is not None:
+            return parsed
+    return default
+
+
+def _optional_int(value: object) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _warn_legacy_model_endpoint(provider: ProviderSpec) -> None:
     legacy_models_url = provider.endpoints.get("models")
     if not legacy_models_url:
@@ -74,6 +106,61 @@ class Config:
             )
         else:
             self.model_cache_path = str(STATE_DIR / "models-cache.json")
+        raw_stats = raw.get("stats")
+        pricing_cfg = (
+            raw_stats.get("pricing", {})
+            if isinstance(raw_stats, dict)
+            else {}
+        )
+        if not isinstance(pricing_cfg, dict):
+            pricing_cfg = {}
+        self.pricing_config = copy.deepcopy(pricing_cfg)
+        remote_cfg = pricing_cfg.get("remote")
+        if not isinstance(remote_cfg, dict):
+            remote_cfg = {}
+        self.pricing_remote_enabled = _resolve_bool_option(
+            remote_cfg.get("enabled"),
+            raw.get("pricing_remote_enabled"),
+            os.environ.get("LLM_GATEWAY_PRICING_REMOTE"),
+            default=True,
+        )
+        self.pricing_litellm_fallback = _resolve_bool_option(
+            remote_cfg.get("litellm_fallback"),
+            raw.get("pricing_litellm_fallback"),
+            os.environ.get("LLM_GATEWAY_PRICING_LITELLM"),
+            default=True,
+        )
+        pricing_cache_path = str(
+            remote_cfg.get("cache_path")
+            or raw.get("pricing_cache_path")
+            or ""
+        ).strip()
+        if not pricing_cache_path:
+            pricing_cache_path = str(
+                Path(self.model_cache_path).with_name("pricing-cache.json")
+            )
+        self.pricing_cache_path = expand_path(pricing_cache_path)
+        self.pricing_litellm_max_models = max(
+            1,
+            min(
+                50,
+                _optional_int(remote_cfg.get("litellm_max_models"))
+                or _optional_int(raw.get("pricing_litellm_max_models"))
+                or 8,
+            ),
+        )
+        raw_provider_map = remote_cfg.get("providers")
+        if not isinstance(raw_provider_map, dict):
+            raw_provider_map = raw.get("pricing_providers")
+        self.pricing_provider_map = {
+            str(key).strip().lower(): str(value).strip().lower()
+            for key, value in (
+                raw_provider_map.items()
+                if isinstance(raw_provider_map, dict)
+                else []
+            )
+            if str(key).strip() and str(value).strip()
+        }
 
         self.default_model = str(raw.get("default_model") or "")
         self.default_provider = str(
@@ -221,7 +308,7 @@ class Config:
             )
         except (TypeError, ValueError):
             self.log_backup_count = DEFAULT_LOG_BACKUP_COUNT
-        self.pricing = PricingTable(stats_cfg.get("pricing") or {})
+        self.pricing = PricingTable(self.pricing_config)
         quota_raw = stats_cfg.get("quota")
         if quota_raw is None:
             quota_raw = stats_cfg.get("limits")

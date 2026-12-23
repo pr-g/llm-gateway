@@ -131,19 +131,17 @@ function fmtBytes(value) {
   if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
   return n + ' B';
 }
-function roundPrice(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return 0;
-  const sign = n < 0 ? -1 : 1;
-  return sign * Math.round((Math.abs(n) + Number.EPSILON) * 100) / 100;
-}
 function fmtPrice(value) {
   if (value === null || value === undefined || value === '') return '-';
   const n = Number(value);
   if (!Number.isFinite(n)) return '-';
-  return roundPrice(n).toLocaleString(numberLocale(), {
+  const abs = Math.abs(n);
+  const digits = abs >= 1 || abs === 0
+    ? 2
+    : Math.min(8, Math.max(2, Math.ceil(-Math.log10(abs)) + 3));
+  return n.toLocaleString(numberLocale(), {
     minimumFractionDigits: 2,
-    maximumFractionDigits: 2
+    maximumFractionDigits: digits
   });
 }
 function currencySymbol(currency) {
@@ -335,6 +333,21 @@ function shortModelName(model) {
   }
   return name || model.slug || '-';
 }
+function pricingSourceType(price) {
+  return price?.source_type || price?.source?.type || 'local';
+}
+function pricingSourceLabel(price) {
+  const type = pricingSourceType(price);
+  if (type === 'local') return t('pricing.sourceLocal');
+  if (type === 'models_dev') return 'models.dev';
+  if (type === 'litellm') return 'LiteLLM';
+  return price.source_label || type;
+}
+function pricingRuleSummary(price) {
+  if (!price) return '';
+  if (currentLang === 'en') return price.rule_summary_en || price.rule_summary || '';
+  return price.rule_summary_zh || price.rule_summary || '';
+}
 function pricingNotes(price) {
   const symbol = currencySymbol(price.currency);
   const notes = [];
@@ -345,13 +358,17 @@ function pricingNotes(price) {
     notes.push(t('pricing.cacheWrite', { price: `${symbol}${fmtPrice(price.cache_write)}` }));
   }
   if (price.tiers > 0) notes.push(t('pricing.tiers', { count: price.tiers }));
-  if (price.adapter_summary) notes.push(pricingSummaryText(price.adapter_summary));
+  const ruleSummary = pricingRuleSummary(price);
+  if (ruleSummary) notes.push(pricingSummaryText(ruleSummary));
+  else if (price.adapter_summary) notes.push(pricingSummaryText(price.adapter_summary));
   else if (Number(price.peak_multiplier || 1) > 1) notes.push(t('pricing.peak', { factor: fmtFactor(price.peak_multiplier) }));
+  if (pricingSourceType(price) !== 'local') notes.push(pricingSourceLabel(price));
   return notes;
 }
 function pricingAdapterLabel(price) {
   const adapter = price.adapter || '';
   if (adapter === 'standard') return t('pricing.standard');
+  if (adapter === 'conditional') return t('pricing.conditional');
   if (adapter === 'weekday_peak') return currentLang === 'zh' ? '工作日峰谷' : 'Weekday peak/off-peak';
   if (adapter === 'deepseek_weekday_peak') return currentLang === 'zh' ? 'DeepSeek 工作日峰谷' : 'DeepSeek weekday peak/off-peak';
   return price.adapter_label || t('pricing.standard');
@@ -382,6 +399,11 @@ function pricingDetail(price) {
     ? `<dd class="muted-value">${esc(t('pricing.notConfigured'))}</dd>`
     : `<dd>${esc(symbol + fmtPrice(price.cache_write))}</dd>`;
   const ruleTitle = pricingAdapterLabel(price);
+  const ruleSummary = pricingRuleSummary(price);
+  const sourceLabel = pricingSourceLabel(price);
+  const sourceLine = price.updated_at
+    ? t('pricing.sourceUpdated', { source: sourceLabel, time: fmtTime(price.updated_at) })
+    : t('pricing.source', { source: sourceLabel });
   const metas = [t('pricing.currency', { currency: price.currency || '-' })];
   if (Number(price.peak_multiplier || 1) > 1) metas.push(t('pricing.peak', { factor: fmtFactor(price.peak_multiplier) }));
   if (price.tiers > 0) metas.push(t('pricing.tiers', { count: price.tiers }));
@@ -393,7 +415,8 @@ function pricingDetail(price) {
     </dl>
     <div class="price-rule">
       <div>${esc(t('pricing.rule', { rule: ruleTitle }))}</div>
-      ${price.adapter_summary ? `<div>${esc(pricingSummaryText(price.adapter_summary))}</div>` : ''}
+      ${ruleSummary ? `<div>${esc(pricingSummaryText(ruleSummary))}</div>` : (price.adapter_summary ? `<div>${esc(pricingSummaryText(price.adapter_summary))}</div>` : '')}
+      <div>${esc(sourceLine)}</div>
       <div>${esc(metas.join(' · '))}</div>
     </div>`;
 }

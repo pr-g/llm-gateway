@@ -131,6 +131,10 @@ class StatsStore(StatsQueryMixin):
             )
             self._writer.start()
 
+    def set_pricing(self, pricing: PricingTable) -> None:
+        """Atomically replace the live pricing table used for new events."""
+        self.pricing = pricing
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
@@ -328,6 +332,7 @@ class StatsStore(StatsQueryMixin):
             return 0
         conn = self._connect()
         try:
+            pricing = self.pricing
             rows = conn.execute(
                 """
                 SELECT id, ts, provider, model, uncached_input_tokens,
@@ -352,14 +357,14 @@ class StatsStore(StatsQueryMixin):
                     output_tokens=output,
                     total_tokens=int(row["total_tokens"] or 0),
                 )
-                cost, _ = self.pricing.calculate(
+                cost, _ = pricing.calculate(
                     str(row["provider"] or ""),
                     model,
                     bare,
                     metrics,
                     ts=float(row["ts"] or 0.0),
                 )
-                updates.append((cost, self.pricing.currency, int(row["id"])))
+                updates.append((cost, pricing.currency, int(row["id"])))
             if updates:
                 conn.executemany(
                     "UPDATE usage_events SET cost = ?, currency = ? WHERE id = ?",
@@ -774,7 +779,8 @@ class StatsStore(StatsQueryMixin):
             if "/" in canonical_model
             else canonical_model
         )
-        cost, _ = self.pricing.calculate(
+        pricing = self.pricing
+        cost, _ = pricing.calculate(
             provider, canonical_model, bare_model, usage, ts=event_ts
         )
         resolved_outcome = str(outcome or usage.outcome or "").strip()
@@ -818,7 +824,7 @@ class StatsStore(StatsQueryMixin):
             "reasoning_tokens": max(0, int(usage.reasoning_tokens)),
             "total_tokens": max(0, int(usage.total_tokens)),
             "cost": cost,
-            "currency": self.pricing.currency,
+            "currency": pricing.currency,
             "quota_status": str(quota_status or "ok"),
             "quota_rule": str(quota_rule or ""),
         }

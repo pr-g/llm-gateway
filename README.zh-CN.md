@@ -94,7 +94,7 @@ llm-gateway-service         服务控制与运维命令
 | `POST /v1/chat/completions` | 转发 OpenAI Chat Completions |
 | `GET /v1/models` | 聚合后的 `<provider>/<model>` 列表 |
 | `GET /v1/model_catalog.json` | 聚合后的 Codex 模型目录 |
-| `POST /api/models/refresh` | 刷新运行中网关的模型目录 |
+| `POST /api/models/refresh` | 刷新运行中网关的模型目录与远程资费 |
 | `GET /api/stats/*` | 汇总、趋势、模型、每日明细、最近调用、配额、存储 API |
 | `GET /api/admin/overview` | 管理页使用的非敏感配置 |
 | `POST /api/access/apply` | 白名单内自助申请 API Key |
@@ -299,8 +299,9 @@ Profile 本身可配置：内置 `generic` 与 `deepseek` 预设可直接按名�
 ```
 
 模型发现结果按 Provider 缓存在 `model_cache_path`，刷新支持 `ETag` 与 `Last-Modified`，
-刷新失败时保留上次成功快照。运行 `llm-gateway-service sync-models` 可立即刷新；Codex
-看到新模型前通常还需重启 app-server 或重开客户端。
+刷新失败时保留上次成功快照；同步模型时也会按需更新 `pricing-cache.json` 资费缓存。运行
+`llm-gateway-service sync-models` 或管理页的“立即更新模型信息”可立即刷新模型目录、
+元数据与资费；Codex 看到新模型前通常还需重启 app-server 或重开客户端。
 
 ## 费用、配额与存储
 
@@ -311,10 +312,44 @@ Profile 本身可配置：内置 `generic` 与 `deepseek` 预设可直接按名�
 - `models`：每百万 Token 单价，可按 `<provider>/<model>`、裸模型名或通配符配置，支持
   `tiers` 与 `currency`。
 - `adapters`：Provider 级计费策略；示例中 DeepSeek 使用 `deepseek_weekday_peak`。
-- 查找优先级依次为精确 Provider/模型、Provider 通配、裸模型名与全局兜底。
+- 查找优先级依次为 `models.dev` Provider 资费、LiteLLM 单模型资费、本地
+  Provider/模型、Provider 通配、裸模型名与全局兜底。
 
-修改单价后执行 `llm-gateway-service reprice-stats` 可重算保留期内历史费用；与 DeepSeek
-官方账单核对时请使用 `provider=deepseek` 筛选。
+主流 Provider 默认自动同步远程资费，优先使用 `models.dev`，仅在其缺少某个模型时回退到
+LiteLLM；保留原始币种，不做汇率换算。远程规则（峰谷、阶梯、倍率）直接作用于对应模型，
+优先于本地手写单价与 Adapter。可通过 `stats.pricing.remote` 调整：
+
+```json
+{
+  "stats": {
+    "pricing": {
+      "remote": {
+        "enabled": true,
+        "litellm_fallback": true,
+        "litellm_max_models": 8,
+        "cache_path": "~/.local/state/llm-gateway/pricing-cache.json",
+        "providers": {"custom-deepseek": "deepseek"}
+      }
+    }
+  }
+}
+```
+
+- `models.dev` 先拉取 `index.json`，仅在 Provider `hash` 变化时按需拉取其分片，并支持
+  `ETag` / `Last-Modified` 条件请求，失败时沿用上次成功缓存与本地配置。
+- LiteLLM 自动刷新按 Provider 限制每轮最多查询 `litellm_max_models` 个缺失模型；手工
+  刷新不设上限。404 结果缓存 24 小时，网络或服务错误缓存 30 分钟。
+- `providers` 可将自定义 Provider ID 显式映射到 `models.dev` Provider ID；内置映射覆盖
+  DeepSeek、OpenAI、Anthropic、Google/Vertex、xAI、Moonshot/Kimi、智谱/Z.AI、MiniMax、
+  阿里/Qwen、OpenRouter、Groq、Mistral、Cohere、Cerebras、DeepInfra、Perplexity、
+  火山、SiliconFlow、Together、Fireworks、Azure 与 Bedrock。
+- 也可用环境变量 `LLM_GATEWAY_PRICING_REMOTE=0` 或
+  `LLM_GATEWAY_PRICING_LITELLM=0` 分别关闭远程资费或 LiteLLM 兜底。
+- 定时同步、`llm-gateway-service sync-models` 与 `POST /api/models/refresh` 会原子替换
+  运行时计价表，新请求立即使用最新资费；已记录的历史费用不会自动重算。
+
+需要按当前单价重算保留期内历史费用时执行 `llm-gateway-service reprice-stats`；与
+DeepSeek 官方账单核对时请使用 `provider=deepseek` 筛选。
 
 ### 配额
 
@@ -497,7 +532,7 @@ llm-gateway-service status         # 健康检查
 llm-gateway-service logs           # 实时日志
 llm-gateway-service restart        # 重启服务
 llm-gateway-service deploy         # 同步仓库最新代码并重启
-llm-gateway-service sync-models    # 刷新模型目录
+llm-gateway-service sync-models    # 刷新模型目录与资费
 llm-gateway-service prune-stats    # 清理超过保留期的统计
 llm-gateway-service reprice-stats  # 按当前单价重算历史费用
 llm-gateway-service ui             # 打开看板

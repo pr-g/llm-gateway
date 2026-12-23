@@ -555,7 +555,7 @@ class GatewayHandler(ProxyMixin, BaseHTTPRequestHandler):
 
         if route == "/api/models/refresh":
             try:
-                catalog = self.syncer.sync(force=True)
+                catalog = self.syncer.sync(force=True, manual=True)
             except Exception as exc:
                 LOG.warning("manual model catalog refresh failed", exc_info=True)
                 self._send_json(
@@ -575,7 +575,14 @@ class GatewayHandler(ProxyMixin, BaseHTTPRequestHandler):
                 and item.get("slug")
                 and str(item.get("visibility") or "list") != "hide"
             ]
-            self._send_json(200, {"count": len(slugs), "models": slugs})
+            self._send_json(
+                200,
+                {
+                    "count": len(slugs),
+                    "models": slugs,
+                    "pricing": self.syncer.pricing_snapshot(),
+                },
+            )
             return
 
         if route == "/api/admin/models/visibility":

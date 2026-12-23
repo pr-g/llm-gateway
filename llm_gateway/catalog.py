@@ -21,6 +21,8 @@ from .model_metadata import (
     apply_model_metadata,
     normalize_reasoning_levels,
 )
+from .pricing import PricingTable
+from .pricing_sync import PricingSyncer
 from .providers import (
     ProviderSpec,
     apply_provider_model_defaults,
@@ -34,6 +36,7 @@ from .routing import (
 
 if TYPE_CHECKING:
     from .config import Config
+    from .stats import StatsStore
 
 
 PROVIDER_OWNED_METADATA_FIELDS = frozenset(
@@ -297,9 +300,13 @@ class ProviderModelCache:
 
 
 class CatalogSyncer:
-    def __init__(self, config: Config):
+    def __init__(
+        self, config: Config, stats: StatsStore | None = None
+    ):
         self.config = config
+        self.stats = stats
         self.lock = threading.Lock()
+        self._pricing_lock = threading.Lock()
         self.cached_catalog: dict[str, object] | None = None
         self.cached_codex_catalog: dict[str, object] | None = None
         self.cached_at = 0.0
@@ -309,6 +316,57 @@ class CatalogSyncer:
         if isinstance(template, dict) and _has_instruction_template(template):
             self.catalog_template = template
         self._load_provider_cache()
+        self.pricing_syncer = PricingSyncer(config)
+        self._apply_pricing_table()
+
+    def _apply_pricing_table(self) -> PricingTable:
+        table = PricingTable(
+            self.config.pricing_config,
+            self.pricing_syncer.pricing_entries(),
+        )
+        if self.stats is not None:
+            self.stats.set_pricing(table)
+        return table
+
+    def _pricing_models(self) -> dict[str, list[str]]:
+        result: dict[str, list[str]] = {}
+        with self.lock:
+            for provider in self.config.providers:
+                cache = self.provider_cache.get(provider.id)
+                slugs: list[str] = []
+                hidden: list[str] = []
+                if cache is not None:
+                    for entry in cache.models:
+                        slug = str(entry.get("slug") or "").strip()
+                        if not slug:
+                            continue
+                        if (
+                            str(entry.get("visibility") or "list")
+                            == "hide"
+                        ):
+                            hidden.append(slug)
+                        else:
+                            slugs.append(slug)
+                if not slugs and not hidden:
+                    for item in provider.static_models:
+                        model_id = str(
+                            item.get("id") or item.get("slug") or ""
+                        ).strip()
+                        if model_id:
+                            slugs.append(model_id)
+                result[provider.id] = slugs + hidden
+        return result
+
+    def refresh_pricing(self, *, manual: bool = False) -> dict[str, object]:
+        with self._pricing_lock:
+            snapshot = self.pricing_syncer.refresh(
+                self._pricing_models(), manual=manual
+            )
+            self._apply_pricing_table()
+            return snapshot
+
+    def pricing_snapshot(self) -> dict[str, object]:
+        return self.pricing_syncer.snapshot()
 
     def _template_path(self) -> Path:
         return Path(self.config.model_cache_path).with_name(
@@ -775,9 +833,18 @@ class CatalogSyncer:
         provider_models = self._fetch_provider_catalog_models(force=force)
         return self._build_catalog_locked(provider_models)
 
-    def sync(self, force: bool = False) -> dict[str, object]:
-        with self.lock:
-            return self._sync_locked(force)
+    def sync(
+        self, force: bool = False, *, manual: bool = False
+    ) -> dict[str, object]:
+        try:
+            with self.lock:
+                catalog = self._sync_locked(force)
+        finally:
+            try:
+                self.refresh_pricing(manual=manual)
+            except Exception:
+                LOG.warning("pricing sync failed", exc_info=True)
+        return catalog
 
     def rebuild_catalog_from_cache(self) -> dict[str, object]:
         with self.lock:

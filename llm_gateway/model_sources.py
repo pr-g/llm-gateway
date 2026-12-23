@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import gzip
 import http.client
@@ -9,6 +10,7 @@ import re
 import socket
 import tomllib
 import urllib.parse
+from dataclasses import dataclass
 from typing import Any
 
 from .model_metadata import normalize_reasoning_levels, positive_int
@@ -24,6 +26,7 @@ MODELS_DEV_MODEL_URL = (
 LITELLM_MODEL_URL = "https://models.litellm.ai/models/{slug}.md"
 
 DATE_SUFFIX = re.compile(r"-\d{4}-\d{2}-\d{2}$")
+MONTH_DAY_SUFFIX = re.compile(r"-(\d{2})(\d{2})$")
 LITELLM_TIER_KEY = re.compile(r"^input_cost_per_token_above_(\d+)k_tokens$")
 MODALITY_PREFIXES = {
     "text/": "text",
@@ -40,6 +43,16 @@ MODEL_METADATA_KEYS = (
     "supported_reasoning_levels",
     "default_reasoning_level",
 )
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    url: str
+    body: str = ""
+    status: int = 200
+    etag: str = ""
+    last_modified: str = ""
+    not_modified: bool = False
 
 
 class _FallbackHTTPSConnection(http.client.HTTPSConnection):
@@ -67,15 +80,36 @@ class _FallbackHTTPSConnection(http.client.HTTPSConnection):
         raise OSError("no usable address")
 
 
-def _fetch(url: str, timeout: float = 15.0) -> str | None:
-    for _ in range(4):
-        parsed = urllib.parse.urlsplit(url)
+def _fetch_response(
+    url: str,
+    *,
+    timeout: float = 15.0,
+    etag: str = "",
+    last_modified: str = "",
+    max_attempts: int = 4,
+) -> FetchResult | None:
+    current_url = url
+    attempts = max(1, int(max_attempts))
+    for _ in range(attempts):
+        parsed = urllib.parse.urlsplit(current_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             return None
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         path = parsed.path or "/"
         if parsed.query:
             path = f"{path}?{parsed.query}"
+        headers = {
+            "Accept": (
+                "application/json, text/markdown, "
+                "text/plain;q=0.8, */*;q=0.1"
+            ),
+            "Accept-Encoding": "gzip",
+            "User-Agent": "llm-gateway-model-metadata/1.0",
+        }
+        if etag:
+            headers["If-None-Match"] = etag
+        if last_modified:
+            headers["If-Modified-Since"] = last_modified
         if parsed.scheme == "https":
             conn: http.client.HTTPConnection = _FallbackHTTPSConnection(
                 parsed.hostname, port, timeout=timeout
@@ -88,14 +122,7 @@ def _fetch(url: str, timeout: float = 15.0) -> str | None:
             conn.request(
                 "GET",
                 path,
-                headers={
-                    "Accept": (
-                        "application/json, text/markdown, "
-                        "text/plain;q=0.8, */*;q=0.1"
-                    ),
-                    "Accept-Encoding": "gzip",
-                    "User-Agent": "llm-gateway-model-metadata/1.0",
-                },
+                headers=headers,
             )
             response = conn.getresponse()
             if response.status in (301, 302, 303, 307, 308):
@@ -103,20 +130,125 @@ def _fetch(url: str, timeout: float = 15.0) -> str | None:
                 response.read()
                 if not location:
                     return None
-                url = urllib.parse.urljoin(url, location)
+                current_url = urllib.parse.urljoin(current_url, location)
                 continue
+            if response.status == 304:
+                response.read()
+                return FetchResult(
+                    url=current_url,
+                    status=304,
+                    etag=response.getheader("ETag") or etag,
+                    last_modified=(
+                        response.getheader("Last-Modified") or last_modified
+                    ),
+                    not_modified=True,
+                )
             if response.status >= 400:
                 response.read()
-                return None
+                if response.status < 500 and response.status != 429:
+                    return FetchResult(
+                        url=current_url,
+                        status=response.status,
+                        etag=response.getheader("ETag") or "",
+                        last_modified=(
+                            response.getheader("Last-Modified") or ""
+                        ),
+                    )
+                continue
             body = response.read()
             if response.getheader("Content-Encoding") == "gzip":
                 body = gzip.decompress(body)
-            return body.decode("utf-8", errors="replace")
+            return FetchResult(
+                url=current_url,
+                body=body.decode("utf-8", errors="replace"),
+                status=response.status,
+                etag=response.getheader("ETag") or "",
+                last_modified=response.getheader("Last-Modified") or "",
+                not_modified=False,
+            )
         except Exception:
             continue
         finally:
             conn.close()
     return None
+
+
+def _fetch(url: str, timeout: float = 15.0) -> str | None:
+    result = _fetch_response(url, timeout=timeout)
+    if (
+        result is None
+        or result.not_modified
+        or not 200 <= result.status < 300
+    ):
+        return None
+    return result.body
+
+
+def fetch_models_dev_index(
+    *,
+    etag: str = "",
+    last_modified: str = "",
+    timeout: float = 10.0,
+    max_attempts: int = 2,
+) -> FetchResult | None:
+    return _fetch_response(
+        MODELS_DEV_INDEX_URL,
+        timeout=timeout,
+        etag=etag,
+        last_modified=last_modified,
+        max_attempts=max_attempts,
+    )
+
+
+def fetch_models_dev_provider_shard(
+    provider: str,
+    *,
+    etag: str = "",
+    last_modified: str = "",
+    timeout: float = 10.0,
+    max_attempts: int = 2,
+) -> FetchResult | None:
+    quoted = urllib.parse.quote(str(provider or "").strip(), safe="")
+    return _fetch_response(
+        MODELS_DEV_PROVIDER_URL.format(provider=quoted),
+        timeout=timeout,
+        etag=etag,
+        last_modified=last_modified,
+        max_attempts=max_attempts,
+    )
+
+
+def fetch_litellm_markdown_result(
+    model_id: str,
+    *,
+    etag: str = "",
+    last_modified: str = "",
+    timeout: float = 10.0,
+    max_attempts: int = 2,
+) -> FetchResult | None:
+    slug = urllib.parse.quote(model_id.lower(), safe="-._")
+    return _fetch_response(
+        LITELLM_MODEL_URL.format(slug=slug),
+        timeout=timeout,
+        etag=etag,
+        last_modified=last_modified,
+        max_attempts=max_attempts,
+    )
+
+
+def models_dev_index_providers(
+    payload: object,
+) -> dict[str, dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return {}
+    providers = payload.get("providers")
+    if not isinstance(providers, dict):
+        return {}
+    return {
+        str(provider_id): dict(entry)
+        for provider_id, entry in providers.items()
+        if str(provider_id).strip() and isinstance(entry, dict)
+    }
 
 
 def fetch_models_dev_provider(
@@ -226,6 +358,82 @@ def _cache_price(value: Any) -> float | None:
     return None
 
 
+def _context_threshold(when: Any) -> int | None:
+    if not isinstance(when, dict) or set(when) != {"context"}:
+        return None
+    context = when.get("context")
+    if not isinstance(context, dict) or set(context) != {"gt"}:
+        return None
+    return positive_int(context.get("gt"))
+
+
+def _text_cost_factor(value: Any) -> float | dict[str, float] | None:
+    direct = _number(value)
+    if direct is not None:
+        return direct
+    if not isinstance(value, dict):
+        return None
+    if "text" in value:
+        return _text_cost_factor(value.get("text"))
+    if not any(key in value for key in ("price", "input", "output")):
+        return None
+    if "price" in value and not any(
+        key in value for key in ("input", "output", "cache")
+    ):
+        return _text_cost_factor(value.get("price"))
+
+    input_block = value.get("input")
+    output_block = value.get("output")
+    cache_block: dict[str, Any] = {}
+    if isinstance(input_block, dict):
+        input_factor = _number(input_block.get("price"))
+        if isinstance(input_block.get("cache"), dict):
+            cache_block = input_block["cache"]
+    else:
+        input_factor = _number(input_block)
+    if isinstance(output_block, dict):
+        output_factor = _number(output_block.get("price"))
+    else:
+        output_factor = _number(output_block)
+    cache_read = _number(cache_block.get("read"))
+    cache_write = _number(cache_block.get("write"))
+    if input_factor is None and output_factor is None:
+        return None
+    fallback_input = input_factor if input_factor is not None else 1.0
+    factors = {
+        "input": fallback_input,
+        "output": output_factor if output_factor is not None else 1.0,
+        "cache_read": (
+            cache_read if cache_read is not None else fallback_input
+        ),
+        "cache_write": (
+            cache_write if cache_write is not None else fallback_input
+        ),
+    }
+    unique = set(factors.values())
+    if len(unique) == 1:
+        return next(iter(unique))
+    return factors
+
+
+def _models_dev_v2_multipliers(cost: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_multipliers = cost.get("multipliers")
+    if not isinstance(raw_multipliers, list):
+        return []
+    multipliers: list[dict[str, Any]] = []
+    for item in raw_multipliers:
+        if not isinstance(item, dict):
+            continue
+        when = item.get("when")
+        if not isinstance(when, dict) or not when:
+            continue
+        factor = _text_cost_factor(item.get("factor"))
+        if factor is None:
+            continue
+        multipliers.append({"when": when, "factor": factor})
+    return multipliers
+
+
 def _models_dev_v2_pricing(cost: dict[str, Any]) -> dict[str, Any] | None:
     text = cost.get("text")
     if not isinstance(text, dict):
@@ -278,13 +486,7 @@ def _models_dev_v2_pricing(cost: dict[str, Any]) -> dict[str, Any] | None:
         for item in raw_overrides:
             if not isinstance(item, dict):
                 continue
-            when = item.get("when")
-            context = when.get("context") if isinstance(when, dict) else None
-            threshold = (
-                positive_int(context.get("gt"))
-                if isinstance(context, dict)
-                else None
-            )
+            threshold = _context_threshold(item.get("when"))
             if threshold is not None and threshold not in thresholds:
                 thresholds.append(threshold)
     if thresholds:
@@ -311,12 +513,7 @@ def _models_dev_v2_pricing(cost: dict[str, Any]) -> dict[str, Any] | None:
             for item in input_overrides or []:
                 if not isinstance(item, dict):
                     continue
-                when = item.get("when")
-                context = when.get("context") if isinstance(when, dict) else None
-                if (
-                    isinstance(context, dict)
-                    and positive_int(context.get("gt")) == threshold
-                ):
+                if _context_threshold(item.get("when")) == threshold:
                     override = _number(item.get("price"))
                     if override is not None:
                         input_price = override
@@ -331,12 +528,7 @@ def _models_dev_v2_pricing(cost: dict[str, Any]) -> dict[str, Any] | None:
             for item in output_overrides or []:
                 if not isinstance(item, dict):
                     continue
-                when = item.get("when")
-                context = when.get("context") if isinstance(when, dict) else None
-                if (
-                    isinstance(context, dict)
-                    and positive_int(context.get("gt")) == threshold
-                ):
+                if _context_threshold(item.get("when")) == threshold:
                     override = _number(item.get("price"))
                     if override is not None:
                         output_price = override
@@ -357,6 +549,9 @@ def _models_dev_v2_pricing(cost: dict[str, Any]) -> dict[str, Any] | None:
             }
         )
         pricing["tiers"] = tiers
+    multipliers = _models_dev_v2_multipliers(cost)
+    if multipliers:
+        pricing["multipliers"] = multipliers
     return pricing
 
 
@@ -589,6 +784,149 @@ def _litellm_reasoning(entry: dict[str, Any]) -> tuple[list[str], str]:
     return efforts, default
 
 
+def _litellm_hours_condition(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, str):
+        intervals = [value]
+    elif isinstance(value, list):
+        intervals = [str(item) for item in value if str(item).strip()]
+    else:
+        return None
+    parts: list[dict[str, Any]] = []
+    valid_time = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    for raw in intervals:
+        text = raw.strip()
+        if "-" not in text:
+            return None
+        start, end = (part.strip() for part in text.split("-", 1))
+        if not valid_time.match(start) or not valid_time.match(end):
+            return None
+        if start == end:
+            if start == "00:00":
+                return {}
+            return None
+        if start < end:
+            parts.append(
+                {
+                    "all": [
+                        {"utc_hours": {"gte": start}},
+                        {"utc_hours": {"lt": end}},
+                    ]
+                }
+            )
+        elif end == "00:00":
+            parts.append({"utc_hours": {"gte": start}})
+        else:
+            parts.append(
+                {
+                    "any": [
+                        {"utc_hours": {"gte": start}},
+                        {"utc_hours": {"lt": end}},
+                    ]
+                }
+            )
+    if not parts:
+        return {}
+    if len(parts) == 1:
+        return parts[0]
+    return {"any": parts}
+
+
+def _litellm_window_condition(
+    window: dict[str, Any],
+    *,
+    default_timezone: str = "",
+) -> dict[str, Any] | None:
+    hours = _litellm_hours_condition(window.get("hours_utc"))
+    if hours is None:
+        return None
+    conditions: list[dict[str, Any]] = []
+    if hours:
+        conditions.append(hours)
+    raw_weekdays = window.get("weekdays")
+    if raw_weekdays is not None:
+        if not isinstance(raw_weekdays, list):
+            return None
+        days: list[int] = []
+        for item in raw_weekdays:
+            try:
+                day = int(item)
+            except (TypeError, ValueError):
+                return None
+            if day < 1 or day > 7:
+                return None
+            if day - 1 not in days:
+                days.append(day - 1)
+        if not days:
+            return None
+        conditions.append(
+            {
+                "weekdays_local": {
+                    "in": sorted(days),
+                    "timezone": str(
+                        window.get("weekday_timezone")
+                        or default_timezone
+                        or "UTC"
+                    ),
+                }
+            }
+        )
+    if not conditions:
+        return None
+    if len(conditions) == 1:
+        return conditions[0]
+    return {"all": conditions}
+
+
+def _litellm_off_peak_rule(entry: dict[str, Any]) -> dict[str, Any] | None:
+    off_peak = entry.get("off_peak_pricing")
+    if not isinstance(off_peak, dict):
+        return None
+    prices: dict[str, float] = {}
+    for key in ("input", "output", "cache_read", "cache_write"):
+        source_key = {
+            "input": "input_cost_per_token",
+            "output": "output_cost_per_token",
+            "cache_read": "cache_read_input_token_cost",
+            "cache_write": "cache_creation_input_token_cost",
+        }[key]
+        parsed = _per_million(off_peak.get(source_key))
+        if parsed is not None:
+            prices[key] = parsed
+    if "input" not in prices and "output" not in prices:
+        return None
+
+    default_tz = str(off_peak.get("weekday_timezone") or "")
+    raw_windows = off_peak.get("windows")
+    if isinstance(raw_windows, list):
+        branches: list[dict[str, Any]] = []
+        for raw_window in raw_windows:
+            if not isinstance(raw_window, dict):
+                return None
+            condition = _litellm_window_condition(
+                raw_window, default_timezone=default_tz
+            )
+            if condition is None:
+                return None
+            branches.append(condition)
+        if not branches:
+            return None
+        when: dict[str, Any] = (
+            branches[0] if len(branches) == 1 else {"any": branches}
+        )
+    else:
+        condition = _litellm_window_condition(
+            {
+                "hours_utc": off_peak.get("hours_utc"),
+                "weekdays": off_peak.get("weekdays"),
+                "weekday_timezone": default_tz,
+            }
+        )
+        if condition is None:
+            return None
+        when = condition
+    return {"when": when, "prices": prices}
+
+
 def _litellm_pricing(entry: dict[str, Any]) -> dict[str, Any] | None:
     input_price = _per_million(entry.get("input_cost_per_token"))
     output_price = _per_million(entry.get("output_cost_per_token"))
@@ -660,6 +998,9 @@ def _litellm_pricing(entry: dict[str, Any]) -> dict[str, Any] | None:
                     else cache_write
                 )
             pricing["tiers"] = [base_tier, upper_tier]
+    off_peak_rule = _litellm_off_peak_rule(entry)
+    if off_peak_rule is not None:
+        pricing["rules"] = [off_peak_rule]
     return pricing
 
 
@@ -690,7 +1031,170 @@ def normalize_litellm_entry(entry: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def normalize_litellm_markdown(text: str) -> dict[str, Any]:
+LITELLM_PROVIDER_ALIASES: dict[str, tuple[str, ...]] = {
+    "deepseek": ("deepseek",),
+    "openai": ("openai",),
+    "anthropic": ("anthropic", "claude"),
+    "google": ("google", "googleaistudio", "googlegemini", "gemini"),
+    "xai": ("xai", "spacexsi", "grok"),
+    "moonshotai": ("moonshotai", "moonshot", "kimi"),
+    "zhipuai": ("zhipuai", "zhipu", "zai", "bigmodel", "glm"),
+    "minimax": ("minimax",),
+    "alibaba": ("alibaba", "alibabacloud", "dashscope", "qwen"),
+    "openrouter": ("openrouter",),
+}
+
+
+def _compact_label(value: object) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(value or "").lower())
+
+
+def _provider_base_label(value: object) -> str:
+    text = re.sub(r"\([^)]*\)", "", str(value or ""))
+    return text.strip().lower()
+
+
+def _litellm_provider_hints(
+    provider_id: object,
+    provider_name: object,
+    provider_hints: tuple[str, ...] | list[str],
+) -> set[str]:
+    if isinstance(provider_hints, str):
+        provider_hints = (provider_hints,)
+    compact_values = {
+        _compact_label(value)
+        for value in (provider_id, provider_name, *provider_hints)
+        if _compact_label(value)
+    }
+    hints = set(compact_values)
+    for key, aliases in LITELLM_PROVIDER_ALIASES.items():
+        group = {_compact_label(key), *(_compact_label(a) for a in aliases)}
+        if compact_values & group:
+            hints.update(group)
+    return hints
+
+
+def _parse_price_cell(value: object) -> float | None:
+    match = re.search(r"\$([\d,]+(?:\.\d+)?)", str(value or ""))
+    if not match:
+        return None
+    try:
+        return float(match.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _litellm_table_prices(text: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    columns: dict[str, int] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        lowered = [cell.lower() for cell in cells]
+        if "provider" in lowered and "input" in lowered and "output" in lowered:
+            columns = {"provider": lowered.index("provider")}
+            for key, label in (
+                ("input", "input"),
+                ("output", "output"),
+                ("cache_read", "cache read"),
+                ("model", "model"),
+            ):
+                for index, cell in enumerate(lowered):
+                    if label in cell:
+                        columns[key] = index
+                        break
+            continue
+        if not columns or len(cells) <= max(columns.values()):
+            continue
+        if all(set(cell) <= {"-", ":"} for cell in cells):
+            continue
+        input_price = _parse_price_cell(cells[columns["input"]])
+        output_price = _parse_price_cell(cells[columns["output"]])
+        if input_price is None and output_price is None:
+            continue
+        row: dict[str, Any] = {
+            "provider": cells[columns["provider"]],
+            "model": (
+                cells[columns["model"]].strip("`")
+                if "model" in columns
+                else ""
+            ),
+            "input": input_price,
+            "output": output_price,
+        }
+        if "cache_read" in columns:
+            cache_read = _parse_price_cell(cells[columns["cache_read"]])
+            if cache_read is not None:
+                row["cache_read"] = cache_read
+        rows.append(row)
+    return rows
+
+
+def _litellm_row_score(row: dict[str, Any], hints: set[str]) -> int:
+    provider_label = _compact_label(
+        _provider_base_label(row.get("provider"))
+    )
+    model_name = str(row.get("model") or "")
+    model_prefix = _compact_label(model_name.split("/", 1)[0])
+    score = 0
+    for hint in hints:
+        if provider_label == hint:
+            score = max(score, 100)
+        elif provider_label.startswith(hint):
+            score = max(score, 85)
+        elif len(provider_label) >= 4 and hint.startswith(provider_label):
+            score = max(score, 75)
+        elif model_prefix == hint:
+            score = max(score, 70)
+    return score
+
+
+def _litellm_summary_pricing(text: str) -> dict[str, Any] | None:
+    price_match = re.search(
+        r"costs\s+\$([\d,]+(?:\.\d+)?)\s+per 1M input tokens and"
+        r"\s+\$([\d,]+(?:\.\d+)?)\s+per 1M output tokens",
+        text,
+    )
+    if not price_match:
+        return None
+    pricing: dict[str, Any] = {
+        "input": float(price_match.group(1).replace(",", "")),
+        "output": float(price_match.group(2).replace(",", "")),
+        "currency": "USD",
+    }
+    cache_match = re.search(
+        r"cache reads at \$([\d,]+(?:\.\d+)?) and "
+        r"cache writes at \$([\d,]+(?:\.\d+)?)",
+        text,
+    )
+    if cache_match:
+        pricing["cache_read"] = float(
+            cache_match.group(1).replace(",", "")
+        )
+        pricing["cache_write"] = float(
+            cache_match.group(2).replace(",", "")
+        )
+    else:
+        cache_read_match = re.search(
+            r"cache reads at \$([\d,]+(?:\.\d+)?)",
+            text,
+        )
+        if cache_read_match:
+            pricing["cache_read"] = float(
+                cache_read_match.group(1).replace(",", "")
+            )
+    return pricing
+
+
+def normalize_litellm_markdown(
+    text: str,
+    *,
+    provider_id: object = "",
+    provider_name: object = "",
+    provider_hints: tuple[str, ...] | list[str] = (),
+) -> dict[str, Any]:
     result: dict[str, Any] = {}
     context_match = re.search(
         r"^-\s*Context window:\s*([\d,]+)\s+tokens", text, re.M
@@ -723,25 +1227,36 @@ def normalize_litellm_markdown(text: str) -> dict[str, Any]:
     if reasoning:
         result["supported_reasoning_levels"] = ["low", "medium", "high"]
         result["default_reasoning_level"] = "high"
-    price_match = re.search(
-        r"costs\s+\$([\d.]+)\s+per 1M input tokens and"
-        r"\s+\$([\d.]+)\s+per 1M output tokens",
-        text,
+    hints = _litellm_provider_hints(
+        provider_id, provider_name, provider_hints
     )
-    if price_match:
-        pricing: dict[str, Any] = {
-            "input": float(price_match.group(1)),
-            "output": float(price_match.group(2)),
+    table_rows = _litellm_table_prices(text)
+    selected: dict[str, Any] | None = None
+    if table_rows:
+        if hints:
+            scored = [
+                (_litellm_row_score(row, hints), index, row)
+                for index, row in enumerate(table_rows)
+            ]
+            scored = [item for item in scored if item[0] > 0]
+            if scored:
+                scored.sort(key=lambda item: (-item[0], item[1]))
+                selected = scored[0][2]
+        else:
+            selected = table_rows[0]
+    if selected is not None:
+        pricing = {
+            "input": selected.get("input") or 0.0,
+            "output": selected.get("output") or 0.0,
             "currency": "USD",
         }
-        cache_match = re.search(
-            r"cache reads at \$([\d.]+) and cache writes at \$([\d.]+)",
-            text,
-        )
-        if cache_match:
-            pricing["cache_read"] = float(cache_match.group(1))
-            pricing["cache_write"] = float(cache_match.group(2))
+        if selected.get("cache_read") is not None:
+            pricing["cache_read"] = selected["cache_read"]
         result["pricing"] = pricing
+    elif not table_rows or not hints:
+        pricing = _litellm_summary_pricing(text)
+        if pricing is not None:
+            result["pricing"] = pricing
     return result
 
 
@@ -770,23 +1285,37 @@ def iter_model_entries(models: object) -> list[tuple[str, dict[str, Any]]]:
     return result
 
 
-def _lookup_keys(model_id: str) -> list[str]:
+def _model_variants(value: str) -> list[str]:
+    variants = [value]
+    without_date = DATE_SUFFIX.sub("", value)
+    if without_date != value:
+        variants.append(without_date)
+    match = MONTH_DAY_SUFFIX.search(without_date)
+    if match:
+        month = int(match.group(1))
+        day = int(match.group(2))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            variants.append(without_date[: match.start()])
+    return variants
+
+
+def model_lookup_keys(model_id: object) -> list[str]:
     raw = str(model_id or "").strip()
     if not raw:
         return []
     bare = raw.rsplit("/", 1)[-1]
     keys: list[str] = []
     for candidate in (raw, bare):
-        for value in (
-            candidate,
-            DATE_SUFFIX.sub("", candidate),
-        ):
+        for value in _model_variants(candidate):
             lowered = value.lower()
             if value and value not in keys:
                 keys.append(value)
             if lowered and lowered not in keys:
                 keys.append(lowered)
     return keys
+
+
+_lookup_keys = model_lookup_keys
 
 
 def find_models_dev_model(
@@ -799,15 +1328,21 @@ def find_models_dev_model(
         return None
     index: dict[str, dict[str, Any]] = {}
     for entry_id, entry in entries:
-        for key in _lookup_keys(entry_id):
-            index.setdefault(key, entry)
+        lookup_sources = [entry_id]
+        for field in ("id", "canonical_id", "slug"):
+            value = str(entry.get(field) or "").strip()
+            if value:
+                lookup_sources.append(value)
+        for source in lookup_sources:
+            for key in model_lookup_keys(source):
+                index.setdefault(key.lower(), entry)
     lookup_id = (
         aliases.get(model_id, aliases.get(model_id.lower(), model_id))
         if aliases
         else model_id
     )
-    for key in _lookup_keys(lookup_id):
-        found = index.get(key)
+    for key in model_lookup_keys(lookup_id):
+        found = index.get(key.lower())
         if found is not None:
             return normalize_models_dev_model(found, model_id)
     return None
@@ -913,4 +1448,58 @@ def to_pricing_entry(metadata: dict[str, Any]) -> dict[str, Any] | None:
             normalized_tiers.append(tier)
         if normalized_tiers:
             entry["tiers"] = normalized_tiers
+    multipliers = pricing.get("multipliers")
+    if isinstance(multipliers, list):
+        normalized_multipliers: list[dict[str, Any]] = []
+        for raw in multipliers:
+            if not isinstance(raw, dict):
+                continue
+            when = raw.get("when")
+            factor = raw.get("factor")
+            if not isinstance(when, dict) or factor is None:
+                continue
+            normalized_multipliers.append(
+                {
+                    "when": copy.deepcopy(when),
+                    "factor": copy.deepcopy(factor),
+                }
+            )
+        if normalized_multipliers:
+            entry["multipliers"] = normalized_multipliers
+    rules = pricing.get("rules")
+    if isinstance(rules, list):
+        normalized_rules: list[dict[str, Any]] = []
+        for raw in rules:
+            if not isinstance(raw, dict):
+                continue
+            when = raw.get("when")
+            if not isinstance(when, dict):
+                continue
+            rule: dict[str, Any] = {"when": copy.deepcopy(when)}
+            if raw.get("factor") is not None:
+                rule["factor"] = copy.deepcopy(raw["factor"])
+            prices = raw.get("prices")
+            if isinstance(prices, dict) and prices:
+                normalized_prices: dict[str, float] = {}
+                for key in (
+                    "input",
+                    "output",
+                    "cache_read",
+                    "cache_write",
+                ):
+                    value = prices.get(key)
+                    if value is None:
+                        continue
+                    try:
+                        parsed = float(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if parsed >= 0:
+                        normalized_prices[key] = round(parsed, 8)
+                if normalized_prices:
+                    rule["prices"] = normalized_prices
+            if "factor" in rule or "prices" in rule:
+                normalized_rules.append(rule)
+        if normalized_rules:
+            entry["rules"] = normalized_rules
     return entry

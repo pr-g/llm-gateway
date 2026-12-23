@@ -8,6 +8,7 @@ from ..catalog import CatalogSyncer
 from ..config import Config
 from ..constants import LOG
 from ..model_metadata import normalize_reasoning_levels, positive_int
+from ..pricing import describe_pricing_rules
 from ..protocols.registry import adapters_for_inbound
 from ..routing import (
     is_model_excluded,
@@ -69,6 +70,36 @@ def build_admin_overview(
         pricing_payload = None
         if price is not None:
             adapter = price.adapter.describe()
+            rules = list(price.rate.rules)
+            rule_summary_zh = describe_pricing_rules(rules, "zh")
+            rule_summary_en = describe_pricing_rules(rules, "en")
+            rule_summary = (
+                rule_summary_zh
+                if str(config.ui_language).lower().startswith("zh")
+                else rule_summary_en
+            )
+            if rules and not price.rate.apply_adapter:
+                adapter_type = "conditional"
+                adapter_label = (
+                    "条件计价"
+                    if str(config.ui_language).lower().startswith("zh")
+                    else "Conditional pricing"
+                )
+                adapter_summary = rule_summary
+            else:
+                adapter_type = adapter.get("type") or "standard"
+                adapter_label = adapter.get("label") or "标准计价"
+                adapter_summary = adapter.get("summary") or ""
+            source = dict(price.source or {})
+            source_type = str(source.get("type") or "local")
+            source_label = str(source.get("label") or "")
+            updated_at = 0.0
+            try:
+                updated_at = max(
+                    0.0, float(source.get("checked_at") or 0.0)
+                )
+            except (TypeError, ValueError):
+                updated_at = 0.0
             pricing_payload = {
                 "input": price.input_per_m,
                 "output": price.output_per_m,
@@ -76,10 +107,18 @@ def build_admin_overview(
                 "cache_write": price.cache_write_per_m,
                 "currency": price.currency,
                 "tiers": len(price.tiers),
-                "adapter": adapter.get("type") or "standard",
-                "adapter_label": adapter.get("label") or "标准计价",
-                "adapter_summary": adapter.get("summary") or "",
-                "peak_multiplier": adapter.get("peak_multiplier", 1.0),
+                "adapter": adapter_type,
+                "adapter_label": adapter_label,
+                "adapter_summary": adapter_summary,
+                "peak_multiplier": price.peak_multiplier,
+                "rules": len(rules),
+                "rule_summary": rule_summary,
+                "rule_summary_zh": rule_summary_zh,
+                "rule_summary_en": rule_summary_en,
+                "source": source,
+                "source_type": source_type,
+                "source_label": source_label,
+                "updated_at": updated_at,
             }
         if provider.protocols_configured:
             native_protocols = provider.native_protocols_for_model(
@@ -233,6 +272,7 @@ def build_admin_overview(
             "provider_cache": syncer.provider_cache_snapshot(),
             "error": catalog_error,
         },
+        "pricing": syncer.pricing_snapshot(),
         "providers": providers_payload,
         "models": models,
         "storage": storage,
