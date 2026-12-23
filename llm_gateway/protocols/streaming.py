@@ -6,10 +6,10 @@ import time
 import uuid
 from typing import Any, Callable
 
-from .chat import (
+from .chat import _normalize_chat_usage
+from .common import (
     _custom_input_from_arguments,
-    _normalize_chat_usage,
-    _resolve_chat_tool_identity,
+    _resolve_tool_identity,
     _response_object,
     _response_terminal_state,
 )
@@ -202,7 +202,7 @@ def stream_chat_completions_as_responses(
     def publish_tool(state: dict[str, Any]) -> None:
         if state["published"]:
             return
-        original_name, namespace, is_custom = _resolve_chat_tool_identity(
+        original_name, namespace, is_custom = _resolve_tool_identity(
             state["name"], tool_bindings, custom_names
         )
         state["name"] = original_name

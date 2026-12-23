@@ -70,7 +70,8 @@ llm-gateway-service         服务控制与运维命令
   同协议透传，跨协议仅在显式启用 Adapter 时转换。
 - **Responses 兼容适配**：`responses_via_chat_v1` 可将 Responses 请求转换为 Chat
   Completions，支持流式、工具、图片、usage；配置 `profile: "deepseek"` 时包含
-  DeepSeek 推理字段映射。
+  DeepSeek 推理字段映射。`responses_to_anthropic_messages_v1` 可将 Responses 请求转换为
+  Anthropic Messages，支持流式、工具、thinking 与 usage。
 - **模型元数据以上游为准**：模型集合、上下文窗口、模态、最大输出和推理档位来自上游
   `catalog_url` 或 `/v1/models` 并本地缓存；静态 `models` 仅作兜底。
 - **用量与费用统计**：记录 Provider、模型、路由、客户端、用户标签、Request ID、状态码、
@@ -85,7 +86,7 @@ llm-gateway-service         服务控制与运维命令
 
 | 路径 | 用途 |
 | --- | --- |
-| `POST /v1/responses` | 原生 Responses 透传，或显式 `responses_via_chat_v1` 转换 |
+| `POST /v1/responses` | 原生 Responses 透传，或显式 `responses_via_chat_v1` / `responses_to_anthropic_messages_v1` 转换 |
 | `POST /v1/messages` | 转发 Anthropic Messages |
 | `POST /v1/chat/completions` | 转发 OpenAI Chat Completions |
 | `GET /v1/models` | 聚合后的 `<provider>/<model>` 列表 |
@@ -197,7 +198,7 @@ python3 gateway.py --config ~/.config/llm-gateway/config.json --check
 | `enabled` | 否 | 设为 `false` 可临时禁用，默认 `true` |
 | `base_url` | 与 `endpoints` 二选一 | 上游 API 根地址，可包含 `/v1`；具体路由路径由网关追加或由 `endpoints` 覆盖 |
 | `protocols` / `model_protocols` | 否 | 原生协议声明与单模型协议覆盖 |
-| `adapters` | 否 | 显式兼容转换，例如 `responses_via_chat_v1` |
+| `adapters` | 否 | 显式兼容转换，例如 `responses_via_chat_v1` / `responses_to_anthropic_messages_v1` |
 | `api_key_env` | 否 | 从环境变量或 `~/.config/llm-gateway/env` 读取密钥 |
 | `models_url` | 否 | 兼容 OpenAI `GET /models` 的模型列表地址 |
 | `catalog_url` | 否 | 富模型目录地址（Codex `model_catalog.json` 格式） |
@@ -261,7 +262,8 @@ python3 gateway.py --config ~/.config/llm-gateway/config.json --check
 `reasoning_effort`，以及 Anthropic Messages 的 `output_config.effort`。同协议透传会保留
 原始字段，因此 `output_config: {"effort": "max"}` 会原样发给 Anthropic 兼容上游；
 `responses_via_chat_v1` 会把识别到的档位转换为 Chat 的 `reasoning_effort`，保留 `max`，
-并按 Provider 的 `profile` 独立映射（`profile: "deepseek"` 仍使用自己的档位映射）。
+`responses_to_anthropic_messages_v1` 会把档位转换为 Anthropic Messages 的 `output_config.effort`；
+两者均按 Provider 的 `profile` 独立映射（`profile: "deepseek"` 仍使用自己的档位映射）。
 Profile 本身可配置：内置 `generic` 与 `deepseek` 预设可直接按名称引用，也可在顶层
 `reasoning_profiles` 定义可复用 Profile，或在 Provider 的 `reasoning_profile` / 适配器
 `profile` 中写内联对象。可用字段：`base`、`effort_map`、`preserve_unknown_effort`、

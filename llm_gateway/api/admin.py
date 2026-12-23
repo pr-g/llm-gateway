@@ -7,6 +7,7 @@ from typing import Any
 from ..catalog import CatalogSyncer
 from ..config import Config
 from ..constants import LOG
+from ..protocols.registry import adapters_for_inbound
 from ..routing import public_endpoint_url, route_for_protocol
 from ..stats import StatsStore
 
@@ -69,18 +70,18 @@ def build_admin_overview(
                 else ["responses"]
             )
         compatibility: list[dict[str, str]] = []
-        adapter_config = provider.adapter_for_model(
-            "responses_via_chat_v1", slug, bare_model
-        )
-        if adapter_config is not None and (
-            not provider.protocols_configured
-            or "chat_completions" in native_protocols
-        ):
+        for adapter_spec in adapters_for_inbound("responses"):
+            if provider.adapter_for_model(
+                adapter_spec.name, slug, bare_model
+            ) is None:
+                continue
+            if adapter_spec.upstream_protocol not in native_protocols:
+                continue
             compatibility.append(
                 {
                     "route": "/v1/responses",
-                    "upstream_protocol": "chat_completions",
-                    "adapter": "responses_via_chat_v1",
+                    "upstream_protocol": adapter_spec.upstream_protocol,
+                    "adapter": adapter_spec.name,
                 }
             )
         provider_model_counts[provider.id] = (

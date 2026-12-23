@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .providers import ProviderSpec
 
+from .protocols.registry import adapters_for_inbound
+
 
 PROTOCOLS = ("responses", "messages", "chat_completions")
 PROTOCOL_ROUTES = {
@@ -175,11 +177,19 @@ def resolve_provider_protocol(
         if inbound in native:
             return inbound, "", None
         if inbound == "responses":
-            adapter = provider.adapter_for_model(
-                "responses_via_chat_v1", canonical_model, bare_model
-            )
-            if adapter is not None and "chat_completions" in native:
-                return "chat_completions", "responses_via_chat_v1", adapter
+            for adapter_spec in adapters_for_inbound(inbound):
+                adapter = provider.adapter_for_model(
+                    adapter_spec.name, canonical_model, bare_model
+                )
+                if (
+                    adapter is not None
+                    and adapter_spec.upstream_protocol in native
+                ):
+                    return (
+                        adapter_spec.upstream_protocol,
+                        adapter_spec.name,
+                        adapter,
+                    )
         return None
 
     if route == "/v1/responses" and provider.responses_mode == "via_chat_completions":

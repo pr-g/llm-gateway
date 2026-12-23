@@ -13,6 +13,13 @@ from ..reasoning import (
     normalize_reasoning_effort,
     resolve_reasoning_profile,
 )
+from .common import (
+    _content_part_text,
+    _custom_input_from_arguments,
+    _resolve_tool_identity,
+    _response_object,
+    _response_terminal_state,
+)
 from .tools import (
     ChatToolBinding,
     _convert_chat_tool_definition,
@@ -44,26 +51,6 @@ def _extract_text_from_content(content: Any) -> str:
     if content is None:
         return ""
     return json.dumps(content, ensure_ascii=False)
-
-
-def _content_part_text(value: object) -> str:
-    if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        parts: list[str] = []
-        for item in value:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                text = item.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "".join(parts)
-    if isinstance(value, dict):
-        text = value.get("text")
-        if isinstance(text, str):
-            return text
-    return ""
 
 
 def _validate_responses_for_chat(payload: dict[str, Any]) -> None:
@@ -495,63 +482,6 @@ def _normalize_chat_usage(raw_usage: Any) -> dict[str, Any]:
     }
 
 
-def _custom_input_from_arguments(arguments: str) -> str:
-    try:
-        parsed = json.loads(arguments)
-    except Exception:
-        return arguments
-    if isinstance(parsed, dict) and isinstance(parsed.get("input"), str):
-        return parsed["input"]
-    return arguments
-
-
-def _response_object(
-    *,
-    response_id: str,
-    created_at: int,
-    requested_model: str,
-    status: str,
-    output_items: list[dict[str, Any]],
-    output_text: str,
-    usage: dict[str, Any],
-    error: dict[str, Any] | None = None,
-    incomplete_details: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    return {
-        "id": response_id,
-        "object": "response",
-        "created_at": created_at,
-        "status": status,
-        "model": requested_model,
-        "output": output_items,
-        "output_text": output_text,
-        "usage": usage,
-        "error": error,
-        "incomplete_details": incomplete_details,
-    }
-
-
-def _response_terminal_state(
-    finish_reason: str,
-) -> tuple[str, dict[str, Any] | None]:
-    if finish_reason == "length":
-        return "incomplete", {"reason": "max_output_tokens"}
-    if finish_reason == "content_filter":
-        return "incomplete", {"reason": "content_filter"}
-    return "completed", None
-
-
-def _resolve_chat_tool_identity(
-    chat_name: str,
-    tool_bindings: dict[str, ChatToolBinding] | None,
-    custom_tool_names: set[str],
-) -> tuple[str, str, bool]:
-    binding = (tool_bindings or {}).get(chat_name)
-    if binding is not None:
-        return binding.name, binding.namespace, binding.custom
-    return chat_name, "", chat_name in custom_tool_names
-
-
 def chat_completions_to_responses_json(
     chat_response: dict[str, Any],
     requested_model: str,
@@ -622,7 +552,7 @@ def chat_completions_to_responses_json(
                 continue
             func = tool_call.get("function") or {}
             chat_name = str(func.get("name") or "")
-            name, namespace, is_custom = _resolve_chat_tool_identity(
+            name, namespace, is_custom = _resolve_tool_identity(
                 chat_name, tool_bindings, custom_names
             )
             call_id = str(tool_call.get("id") or f"call_{uuid.uuid4().hex[:12]}")

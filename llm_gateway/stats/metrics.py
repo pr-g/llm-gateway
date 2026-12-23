@@ -230,13 +230,15 @@ class UsageTap:
         )
 
         cache_read = 0
+        cache_write = 0
         input_details = usage.get("input_tokens_details") or usage.get(
             "prompt_tokens_details"
         )
-        if isinstance(input_details, dict) and input_details.get(
-            "cached_tokens"
-        ) is not None:
-            cache_read = int(input_details.get("cached_tokens") or 0)
+        if isinstance(input_details, dict):
+            if input_details.get("cached_tokens") is not None:
+                cache_read = int(input_details.get("cached_tokens") or 0)
+            if input_details.get("cache_write_tokens") is not None:
+                cache_write = int(input_details.get("cache_write_tokens") or 0)
         elif usage.get("prompt_cache_hit_tokens") is not None:
             cache_read = int(usage.get("prompt_cache_hit_tokens") or 0)
 
@@ -249,7 +251,7 @@ class UsageTap:
         ) is not None:
             reasoning = int(output_details.get("reasoning_tokens") or 0)
 
-        uncached_input = max(0, input_tokens - cache_read)
+        uncached_input = max(0, input_tokens - cache_read - cache_write)
         total_tokens = int(
             usage.get("total_tokens") or (input_tokens + output_tokens)
         )
@@ -257,7 +259,7 @@ class UsageTap:
         self.metrics.input_tokens = max(0, input_tokens)
         self.metrics.uncached_input_tokens = uncached_input
         self.metrics.cache_read_tokens = max(0, cache_read)
-        self.metrics.cache_write_tokens = 0
+        self.metrics.cache_write_tokens = max(0, cache_write)
         self.metrics.output_tokens = max(0, output_tokens)
         self.metrics.reasoning_tokens = max(0, reasoning)
         self.metrics.total_tokens = max(0, total_tokens)

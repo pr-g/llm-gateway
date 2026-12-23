@@ -278,6 +278,58 @@ class _DeepSeekUpstream(BaseHTTPRequestHandler):
             return
 
         if self.path == "/anthropic/v1/messages":
+            if body.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+
+                def emit(event: dict) -> None:
+                    data = (
+                        f"event: {event['type']}\n"
+                        f"data: {json.dumps(event)}\n\n"
+                    ).encode("utf-8")
+                    self._write_chunk(data)
+
+                emit(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": "msg_stream_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [],
+                            "usage": {"input_tokens": 60, "output_tokens": 0},
+                        },
+                    }
+                )
+                emit(
+                    {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "text", "text": ""},
+                    }
+                )
+                emit(
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": "hi"},
+                    }
+                )
+                emit({"type": "content_block_stop", "index": 0})
+                emit(
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn"},
+                        "usage": {"output_tokens": 5},
+                    }
+                )
+                emit({"type": "message_stop"})
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                self.close_connection = True
+                return
             self._send_json(
                 {
                     "id": "msg_1",
@@ -3944,6 +3996,51 @@ class UsageStatsUnitTests(unittest.TestCase):
             )
         )
 
+    def test_provider_protocol_supports_responses_to_anthropic_messages_adapter(self):
+        provider = gw_providers.parse_provider_dict(
+            {
+                "id": "acme",
+                "base_url": "https://example.test",
+                "protocols": {"messages": {}},
+                "adapters": {
+                    "responses_to_anthropic_messages_v1": {"profile": "deepseek"}
+                },
+            }
+        )
+        self.assertIsNotNone(provider)
+        assert provider is not None
+        adapted = gw_routing.resolve_provider_protocol(
+            provider, "acme/chat", "/v1/responses"
+        )
+        self.assertIsNotNone(adapted)
+        assert adapted is not None
+        self.assertEqual(
+            adapted[:2], ("messages", "responses_to_anthropic_messages_v1")
+        )
+        self.assertEqual(adapted[2].get("profile"), "deepseek")
+        self.assertEqual(
+            gw_routing.resolve_provider_protocol(
+                provider, "acme/chat", "/v1/messages"
+            ),
+            ("messages", "", None),
+        )
+
+        native_provider = gw_providers.parse_provider_dict(
+            {
+                "id": "acme",
+                "base_url": "https://example.test",
+                "protocols": {"responses": {}, "messages": {}},
+                "adapters": {"responses_to_anthropic_messages_v1": {}},
+            }
+        )
+        assert native_provider is not None
+        self.assertEqual(
+            gw_routing.resolve_provider_protocol(
+                native_provider, "acme/chat", "/v1/responses"
+            ),
+            ("responses", "", None),
+        )
+
     def test_chat_translation_maps_custom_tools_round_trip(self):
         payload = {
             "input": [
@@ -4451,6 +4548,329 @@ class UsageStatsUnitTests(unittest.TestCase):
             self.assertTrue((Path(tmp) / "gateway.log.2").is_file())
             self.assertEqual(log_path.stat().st_mode & 0o777, 0o600)
 
+    def test_messages_translation_builds_anthropic_request(self):
+        payload = {
+            "instructions": "Be brief",
+            "max_output_tokens": 256,
+            "reasoning": {"effort": "medium"},
+            "input": [
+                {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hi"}],
+                },
+                {
+                    "type": "reasoning",
+                    "summary": [],
+                    "content": [{"type": "reasoning_text", "text": "think"}],
+                    "encrypted_content": "sig",
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hello"}],
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "c1",
+                    "name": "echo",
+                    "arguments": '{"text":"hi"}',
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "c1",
+                    "output": "done",
+                },
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "echo",
+                    "description": "Echo text",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                    },
+                }
+            ],
+            "tool_choice": "auto",
+        }
+        converted = gw_protocols.responses_to_anthropic_messages(
+            payload, "deepseek-chat", profile="deepseek"
+        )
+        self.assertEqual(converted["model"], "deepseek-chat")
+        self.assertEqual(converted["system"], "Be brief")
+        self.assertEqual(converted["max_tokens"], 256)
+        self.assertEqual(converted["output_config"], {"effort": "high"})
+        self.assertEqual(converted["tool_choice"], {"type": "auto"})
+        self.assertEqual(
+            [item["role"] for item in converted["messages"]],
+            ["user", "assistant", "user"],
+        )
+        assistant = converted["messages"][1]["content"]
+        self.assertEqual(
+            [block["type"] for block in assistant],
+            ["thinking", "text", "tool_use"],
+        )
+        self.assertEqual(assistant[0]["signature"], "sig")
+        self.assertEqual(assistant[2]["name"], "echo")
+        self.assertEqual(assistant[2]["input"], {"text": "hi"})
+        self.assertEqual(
+            converted["messages"][2]["content"][0],
+            {
+                "type": "tool_result",
+                "tool_use_id": "c1",
+                "content": "done",
+            },
+        )
+        self.assertEqual(converted["tools"][0]["name"], "echo")
+
+    def test_messages_translation_maps_namespaced_and_custom_tools(self):
+        payload = {
+            "input": "hi",
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "workspace",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "read",
+                            "description": "Read a file",
+                            "parameters": {"type": "object", "properties": {}},
+                        }
+                    ],
+                },
+                {
+                    "type": "custom",
+                    "name": "apply_patch",
+                    "description": "Patch files",
+                },
+            ],
+            "tool_choice": {
+                "type": "function",
+                "namespace": "workspace",
+                "name": "read",
+            },
+        }
+        converted = gw_protocols.responses_to_anthropic_messages(
+            payload, "deepseek-chat"
+        )
+        by_name = {tool["name"]: tool for tool in converted["tools"]}
+        self.assertIn("workspace__read", by_name)
+        self.assertIn("apply_patch", by_name)
+        self.assertEqual(
+            by_name["apply_patch"]["input_schema"]["required"], ["input"]
+        )
+        self.assertEqual(
+            converted["tool_choice"],
+            {"type": "tool", "name": "workspace__read"},
+        )
+        self.assertIn("workspace", by_name["workspace__read"]["description"])
+
+    def test_messages_translation_rejects_stateful_responses(self):
+        with self.assertRaises(gw_protocols.UnsupportedFeatureError):
+            gw_protocols.responses_to_anthropic_messages(
+                {"input": "hi", "store": True}, "deepseek-chat"
+            )
+
+    def test_messages_translation_converts_response_and_usage(self):
+        converted = gw_protocols.anthropic_messages_to_responses_json(
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": "deep",
+                        "signature": "sig",
+                    },
+                    {"type": "text", "text": "hi"},
+                    {
+                        "type": "tool_use",
+                        "id": "call_1",
+                        "name": "echo",
+                        "input": {"text": "x"},
+                    },
+                ],
+                "stop_reason": "tool_use",
+                "usage": {
+                    "input_tokens": 50,
+                    "output_tokens": 15,
+                    "cache_read_input_tokens": 20,
+                    "cache_creation_input_tokens": 5,
+                    "output_tokens_details": {"thinking_tokens": 4},
+                },
+            },
+            "sub2api/DeepSeek-Flash",
+        )
+        self.assertEqual(converted["status"], "completed")
+        self.assertEqual(
+            [item["type"] for item in converted["output"]],
+            ["reasoning", "message", "function_call"],
+        )
+        reasoning = converted["output"][0]
+        self.assertEqual(reasoning["content"][0]["text"], "deep")
+        self.assertEqual(reasoning["encrypted_content"], "sig")
+        self.assertEqual(converted["output_text"], "hi")
+        self.assertEqual(
+            json.loads(converted["output"][2]["arguments"]), {"text": "x"}
+        )
+        self.assertEqual(converted["usage"]["input_tokens"], 75)
+        self.assertEqual(
+            converted["usage"]["input_tokens_details"]["cached_tokens"], 20
+        )
+        self.assertEqual(
+            converted["usage"]["input_tokens_details"]["cache_write_tokens"], 5
+        )
+        self.assertEqual(
+            converted["usage"]["output_tokens_details"]["reasoning_tokens"], 4
+        )
+        self.assertEqual(converted["usage"]["total_tokens"], 90)
+
+        incomplete = gw_protocols.anthropic_messages_to_responses_json(
+            {
+                "type": "message",
+                "content": [{"type": "text", "text": "partial"}],
+                "stop_reason": "max_tokens",
+                "usage": {"input_tokens": 3, "output_tokens": 2},
+            },
+            "sub2api/DeepSeek-Flash",
+        )
+        self.assertEqual(incomplete["status"], "incomplete")
+        self.assertEqual(
+            incomplete["incomplete_details"], {"reason": "max_output_tokens"}
+        )
+
+    def test_stream_anthropic_messages_as_responses(self):
+        def sse(event: dict) -> bytes:
+            return (
+                f"event: {event['type']}\n"
+                f"data: {json.dumps(event)}\n\n"
+            ).encode("utf-8")
+
+        events = [
+            {
+                "type": "message_start",
+                "message": {
+                    "usage": {
+                        "input_tokens": 50,
+                        "cache_read_input_tokens": 30,
+                        "cache_creation_input_tokens": 10,
+                        "output_tokens": 0,
+                    }
+                },
+            },
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "think "},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {"type": "text", "text": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "text_delta", "text": "hi"},
+            },
+            {"type": "content_block_stop", "index": 1},
+            {
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "call_1",
+                    "name": "echo",
+                    "input": {},
+                },
+            },
+            {
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": '{"text":',
+                },
+            },
+            {
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": '"x"}',
+                },
+            },
+            {"type": "content_block_stop", "index": 2},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use"},
+                "usage": {"output_tokens": 20},
+            },
+            {"type": "message_stop"},
+        ]
+        emitted: list[bytes] = []
+        outcome = gw_protocols.stream_anthropic_messages_as_responses(
+            _ChunkResponse([sse(event) for event in events]),
+            "sub2api/DeepSeek-Flash",
+            emitted.append,
+        )
+        self.assertEqual(outcome, "completed")
+        payloads = _sse_payloads(b"".join(emitted))
+        types = [item["type"] for item in payloads]
+        self.assertIn("response.reasoning_text.delta", types)
+        self.assertIn("response.output_text.delta", types)
+        self.assertIn("response.function_call_arguments.delta", types)
+        self.assertEqual(payloads[-1]["type"], "response.completed")
+        response = payloads[-1]["response"]
+        self.assertEqual(
+            [item["type"] for item in response["output"]],
+            ["reasoning", "message", "function_call"],
+        )
+        self.assertEqual(response["output"][0]["encrypted_content"], "sig")
+        self.assertEqual(response["output"][0]["content"][0]["text"], "think ")
+        self.assertEqual(response["output_text"], "hi")
+        self.assertEqual(response["usage"]["input_tokens"], 90)
+        self.assertEqual(response["usage"]["total_tokens"], 110)
+
+        error_emitted: list[bytes] = []
+        error_outcome = gw_protocols.stream_anthropic_messages_as_responses(
+            _ChunkResponse(
+                [
+                    sse(
+                        {
+                            "type": "error",
+                            "error": {
+                                "type": "overloaded_error",
+                                "message": "overloaded",
+                            },
+                        }
+                    )
+                ]
+            ),
+            "sub2api/DeepSeek-Flash",
+            error_emitted.append,
+        )
+        self.assertEqual(error_outcome, "failed")
+        error_payloads = _sse_payloads(b"".join(error_emitted))
+        self.assertEqual(error_payloads[-1]["type"], "response.failed")
+        self.assertEqual(
+            error_payloads[-1]["response"]["error"]["message"], "overloaded"
+        )
+
 
 class EndToEndGatewayTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -4550,6 +4970,93 @@ class EndToEndGatewayTests(unittest.TestCase):
             config, env_extra={"TEST_DEEPSEEK_KEY": "sk-test-deepseek"}
         )
         self.addCleanup(self.gateway.close)
+
+    def test_responses_to_anthropic_messages_adapter_end_to_end(self):
+        ds_port = self.deepseek.server_address[1]
+        config = {
+            "listen": {"host": "127.0.0.1", "port": _free_port()},
+            "codex_catalog_path": str(
+                Path(self.temporary.name) / "messages-models.llm.json"
+            ),
+            "providers": [
+                {
+                    "id": "msgs",
+                    "display_name": "Messages",
+                    "type": "http",
+                    "prefix": "msgs/",
+                    "strip_prefix": True,
+                    "api_key_env": "TEST_DEEPSEEK_KEY",
+                    "base_url": f"http://127.0.0.1:{ds_port}",
+                    "protocols": {
+                        "messages": {
+                            "endpoint": (
+                                f"http://127.0.0.1:{ds_port}"
+                                "/anthropic/v1/messages"
+                            )
+                        }
+                    },
+                    "adapters": {
+                        "responses_to_anthropic_messages_v1": {"profile": "deepseek"}
+                    },
+                    "models": [{"id": "deepseek-chat"}],
+                }
+            ],
+            "stats": {"enabled": False},
+        }
+        gateway = _RunningGateway(
+            config, env_extra={"TEST_DEEPSEEK_KEY": "sk-test-deepseek"}
+        )
+        self.addCleanup(gateway.close)
+
+        status, _, body = gateway.post(
+            "/v1/responses",
+            {
+                "model": "msgs/deepseek-chat",
+                "input": "hi",
+                "max_output_tokens": 64,
+                "reasoning": {"effort": "max"},
+            },
+        )
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["output_text"], "hi")
+        sent = _DeepSeekUpstream.received_bodies[-1]
+        self.assertEqual(sent["model"], "deepseek-chat")
+        self.assertEqual(sent["max_tokens"], 64)
+        self.assertEqual(sent["output_config"], {"effort": "max"})
+        self.assertEqual(
+            _DeepSeekUpstream.received_paths[-1], "/anthropic/v1/messages"
+        )
+        self.assertEqual(
+            _DeepSeekUpstream.received_headers[-1].get("x-api-key"),
+            "sk-test-deepseek",
+        )
+
+        status, _, body = gateway.post(
+            "/v1/responses",
+            {
+                "model": "msgs/deepseek-chat",
+                "input": "hi",
+                "max_output_tokens": 64,
+                "stream": True,
+            },
+        )
+        self.assertEqual(status, 200)
+        events = _sse_payloads(body)
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertEqual(events[-1]["response"]["output_text"], "hi")
+
+        _, _, overview_body = gateway.get("/api/admin/overview")
+        overview = json.loads(overview_body)
+        model = next(
+            item
+            for item in overview["models"]
+            if item["slug"] == "msgs/deepseek-chat"
+        )
+        self.assertIn(
+            "responses_to_anthropic_messages_v1",
+            {item["adapter"] for item in model["compatibility"]},
+        )
 
     def test_streaming_relay_and_stats(self):
         conn = http.client.HTTPConnection(

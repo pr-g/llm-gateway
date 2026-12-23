@@ -10,9 +10,12 @@ from .constants import LOG
 from .errors import UnsupportedFeatureError
 from .http_utils import parse_upstream_url
 from .protocols import (
+    anthropic_messages_to_responses_json,
     build_chat_tool_bindings,
     chat_completions_to_responses_json,
+    responses_to_anthropic_messages,
     responses_to_chat_completions,
+    stream_anthropic_messages_as_responses,
     stream_chat_completions_as_responses,
 )
 from .providers import ProviderSpec
@@ -349,6 +352,183 @@ class ProxyMixin:
                     pass
             return 502, "upstream_error", UsageMetrics()
 
+    def _proxy_responses_to_anthropic_messages(
+        self,
+        provider: ProviderSpec,
+        payload: dict[str, Any],
+        upstream_model: str,
+        display_model: str,
+        extra_response_headers: dict[str, str] | None = None,
+        adapter_config: dict[str, Any] | None = None,
+    ) -> tuple[int, str, UsageMetrics]:
+        profile = provider.reasoning_profile_for(
+            (adapter_config or {}).get("profile")
+        )
+        tool_bindings = build_chat_tool_bindings(payload)
+        try:
+            messages_payload = responses_to_anthropic_messages(
+                payload,
+                upstream_model,
+                profile=profile,
+                tool_bindings=tool_bindings,
+                default_max_tokens=int(
+                    (adapter_config or {}).get("default_max_tokens") or 32000
+                ),
+            )
+        except UnsupportedFeatureError as exc:
+            self._send_protocol_error(
+                "/v1/responses",
+                400,
+                str(exc),
+                error_type="invalid_request_error",
+                code="unsupported_feature",
+            )
+            return 400, "unsupported_feature", UsageMetrics()
+        custom_names = {
+            binding.name
+            for binding in tool_bindings.values()
+            if binding.custom
+        }
+        url = provider.endpoint_url("/v1/messages")
+        scheme, host, port, path = parse_upstream_url(url)
+        headers = self._upstream_headers()
+        headers.setdefault("anthropic-version", "2023-06-01")
+        headers.update(
+            self._provider_auth_headers(provider, "/v1/messages", "messages")
+        )
+        body = json.dumps(messages_payload, ensure_ascii=False).encode("utf-8")
+        started = time.time()
+        if scheme == "https":
+            conn: http.client.HTTPConnection = (
+                http.client.HTTPSConnection(host, port, timeout=300)
+            )
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=300)
+        response_started = False
+        try:
+            conn.request("POST", path, body=body, headers=headers)
+            response = conn.getresponse()
+            status = response.status
+            if status != 200:
+                raw = response.read()
+                content_type = response.getheader(
+                    "Content-Type", "application/json"
+                )
+                response_started = True
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(raw)))
+                for key, value in (extra_response_headers or {}).items():
+                    self.send_header(key, value)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+                conn.close()
+                return status, f"http_{status}", UsageMetrics()
+
+            if messages_payload["stream"]:
+                response_started = True
+                self.send_response(200)
+                self.send_header(
+                    "Content-Type", "text/event-stream; charset=utf-8"
+                )
+                self.send_header("Cache-Control", "no-cache")
+                for key, value in (extra_response_headers or {}).items():
+                    self.send_header(key, value)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                tap = UsageTap("/v1/responses", "text/event-stream", started)
+                error_type = ""
+                client_open = True
+
+                def emit(data: bytes) -> None:
+                    nonlocal client_open, error_type
+                    if client_open:
+                        try:
+                            self.wfile.write(data)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            client_open = False
+                            error_type = "client_disconnect"
+                    tap.feed(data)
+
+                try:
+                    outcome = stream_anthropic_messages_as_responses(
+                        response,
+                        display_model,
+                        emit,
+                        custom_tool_names=custom_names,
+                        tool_bindings=tool_bindings,
+                    )
+                    if outcome == "failed" and not error_type:
+                        error_type = "upstream_stream_failed"
+                except (BrokenPipeError, ConnectionResetError):
+                    error_type = "client_disconnect"
+                except Exception:
+                    error_type = "upstream_disconnect"
+                finally:
+                    conn.close()
+                return 200, error_type, tap.finish()
+
+            raw = response.read()
+            conn.close()
+            try:
+                messages_json = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self._send_json(
+                    502,
+                    {
+                        "error": {
+                            "message": "invalid JSON from upstream messages endpoint",
+                            "type": "api_error",
+                        }
+                    },
+                    extra_headers=extra_response_headers,
+                )
+                return 502, "upstream_invalid_json", UsageMetrics()
+
+            responses_json = anthropic_messages_to_responses_json(
+                messages_json,
+                display_model,
+                custom_tool_names=custom_names,
+                tool_bindings=tool_bindings,
+            )
+            body_bytes = json.dumps(
+                responses_json, ensure_ascii=False
+            ).encode("utf-8")
+            response_started = True
+            self.send_response(200)
+            self.send_header(
+                "Content-Type", "application/json; charset=utf-8"
+            )
+            self.send_header("Content-Length", str(len(body_bytes)))
+            for key, value in (extra_response_headers or {}).items():
+                self.send_header(key, value)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body_bytes)
+            tap = UsageTap("/v1/responses", "application/json", started)
+            tap.feed(body_bytes)
+            return 200, "", tap.finish()
+        except Exception as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            LOG.exception("responses->messages translation failed")
+            if not response_started:
+                try:
+                    self._send_protocol_error(
+                        "/v1/responses",
+                        502,
+                        str(exc),
+                        error_type="api_error",
+                        code="upstream_error",
+                    )
+                except Exception:
+                    pass
+            return 502, "upstream_error", UsageMetrics()
+
     def _quota_headers(
         self, quota: QuotaEvaluation
     ) -> dict[str, str]:
@@ -621,6 +801,21 @@ class ProxyMixin:
         ):
             status, error_type, metrics = (
                 self._proxy_responses_via_chat_completions(
+                    provider,
+                    payload,
+                    decision.upstream_model,
+                    decision.canonical_model,
+                    extra_headers,
+                    adapter_config=decision.adapter_config,
+                )
+            )
+        elif (
+            route == "/v1/responses"
+            and provider.kind == "http"
+            and decision.adapter == "responses_to_anthropic_messages_v1"
+        ):
+            status, error_type, metrics = (
+                self._proxy_responses_to_anthropic_messages(
                     provider,
                     payload,
                     decision.upstream_model,

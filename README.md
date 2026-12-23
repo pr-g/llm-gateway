@@ -76,6 +76,8 @@ quota evaluation, and analytics live under `stats/`.
 - **Responses compatibility adapter**: `responses_via_chat_v1` converts Responses requests
   to Chat Completions for Codex-compatible workflows, including streaming, tools, images,
   usage, and DeepSeek reasoning fields when `profile: "deepseek"` is set.
+  `responses_to_anthropic_messages_v1` converts Responses requests to Anthropic Messages, including
+  streaming, tools, thinking, and usage.
 - **Upstream-driven model metadata**: model lists, context windows, modalities, maximum
   output, and reasoning levels come from upstream `catalog_url` or `/v1/models` and are
   cached locally. Static `models` is fallback only.
@@ -94,7 +96,7 @@ quota evaluation, and analytics live under `stats/`.
 
 | Route | Purpose |
 | --- | --- |
-| `POST /v1/responses` | Native Responses pass-through or explicit `responses_via_chat_v1` conversion |
+| `POST /v1/responses` | Native Responses pass-through or explicit `responses_via_chat_v1` / `responses_to_anthropic_messages_v1` conversion |
 | `POST /v1/messages` | Anthropic Messages forwarding |
 | `POST /v1/chat/completions` | OpenAI Chat Completions forwarding |
 | `GET /v1/models` | Aggregated canonical `<provider>/<model>` list |
@@ -207,7 +209,7 @@ Provider fields:
 | `enabled` | no | Set to `false` to temporarily disable; defaults to `true` |
 | `base_url` | required unless `endpoints` is set | Upstream API root, optionally including `/v1`; concrete route paths are derived or overridden via `endpoints` |
 | `protocols` / `model_protocols` | no | Native protocol support and per-model protocol overrides |
-| `adapters` | no | Explicit compatibility conversions such as `responses_via_chat_v1` |
+| `adapters` | no | Explicit compatibility conversions such as `responses_via_chat_v1` / `responses_to_anthropic_messages_v1` |
 | `api_key_env` | no | Reads the API key from an environment variable or an entry in `~/.config/llm-gateway/env` |
 | `models_url` | no | OpenAI-compatible `GET /models` endpoint |
 | `catalog_url` | no | Rich model catalog endpoint (Codex `model_catalog.json` format) |
@@ -272,7 +274,8 @@ Reasoning effort is accepted from `reasoning.effort` (Responses), `reasoning_eff
 (Chat Completions), and `output_config.effort` (Anthropic Messages). Native protocol
 passthrough leaves the original fields intact, so `output_config: {"effort": "max"}` is
 forwarded as-is to Anthropic-compatible upstreams. `responses_via_chat_v1` translates the
-detected effort to chat `reasoning_effort`, preserves `max`, and applies provider-specific
+detected effort to chat `reasoning_effort` and `responses_to_anthropic_messages_v1` translates it to
+Anthropic Messages `output_config.effort`, preserves `max`, and applies provider-specific
 profiles independently (`profile: "deepseek"` keeps its own effort mapping). Profiles are
 configurable: built-in `generic` and `deepseek` presets can be referenced by name, reusable
 profiles can be defined under top-level `reasoning_profiles`, and an inline object can be
