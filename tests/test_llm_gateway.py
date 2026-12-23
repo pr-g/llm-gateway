@@ -4711,6 +4711,7 @@ class UsageStatsUnitTests(unittest.TestCase):
         )
         reasoning = converted["output"][0]
         self.assertEqual(reasoning["content"][0]["text"], "deep")
+        self.assertEqual(reasoning["summary"][0]["text"], "deep")
         self.assertEqual(reasoning["encrypted_content"], "sig")
         self.assertEqual(converted["output_text"], "hi")
         self.assertEqual(
@@ -4741,6 +4742,138 @@ class UsageStatsUnitTests(unittest.TestCase):
         self.assertEqual(
             incomplete["incomplete_details"], {"reason": "max_output_tokens"}
         )
+
+    def test_messages_translation_restores_redacted_thinking(self):
+        converted = gw_protocols.responses_to_anthropic_messages(
+            {
+                "input": [
+                    {"role": "user", "content": "hi"},
+                    {
+                        "type": "reasoning",
+                        "summary": [],
+                        "content": [],
+                        "encrypted_content": "sig",
+                    },
+                    {"role": "assistant", "content": "hello"},
+                ]
+            },
+            "sub2api/DeepSeek-Flash",
+        )
+        assistant = converted["messages"][1]["content"]
+        self.assertEqual(
+            assistant[0],
+            {"type": "redacted_thinking", "data": "sig"},
+        )
+
+    def test_stream_anthropic_messages_keeps_redacted_thinking(self):
+        def sse(event: dict) -> bytes:
+            return (
+                f"event: {event['type']}\n"
+                f"data: {json.dumps(event)}\n\n"
+            ).encode("utf-8")
+
+        events = [
+            {"type": "message_start", "message": {"usage": {}}},
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "redacted_thinking",
+                    "data": "opaque",
+                },
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 3},
+            },
+            {"type": "message_stop"},
+        ]
+        emitted: list[bytes] = []
+        outcome = gw_protocols.stream_anthropic_messages_as_responses(
+            _ChunkResponse([sse(event) for event in events]),
+            "sub2api/DeepSeek-Flash",
+            emitted.append,
+        )
+        self.assertEqual(outcome, "completed")
+        payloads = _sse_payloads(b"".join(emitted))
+        response = payloads[-1]["response"]
+        self.assertEqual(response["output"][0]["type"], "reasoning")
+        self.assertEqual(response["output"][0]["encrypted_content"], "opaque")
+
+    def test_chat_translation_preserves_list_content_and_reasoning(self):
+        converted = gw_protocols.chat_completions_to_responses_json(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "reasoning": "why",
+                            "content": [
+                                {"type": "text", "text": "hel"},
+                                {"type": "text", "text": "lo"},
+                            ],
+                            "refusal": "no",
+                        },
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 10,
+                    "cache_read_input_tokens": 4,
+                    "cache_creation_input_tokens": 2,
+                    "output_tokens": 3,
+                },
+            },
+            "deepseek/deepseek-chat",
+        )
+        self.assertEqual(converted["output_text"], "hello")
+        self.assertEqual(
+            converted["output"][0]["summary"][0]["text"], "why"
+        )
+        self.assertEqual(
+            [part["type"] for part in converted["output"][1]["content"]],
+            ["output_text", "output_text", "refusal"],
+        )
+        self.assertEqual(converted["usage"]["input_tokens"], 16)
+        self.assertEqual(
+            converted["usage"]["input_tokens_details"],
+            {"cached_tokens": 4, "cache_write_tokens": 2},
+        )
+
+    def test_stream_chat_handles_content_parts_and_reasoning_alias(self):
+        events = [
+            {"choices": [{"delta": {"reasoning": "why"}, "finish_reason": None}]},
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "content": [{"type": "text", "text": "hi"}]
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            },
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+        ]
+        chunks = [
+            b"data: " + json.dumps(event).encode("utf-8") + b"\n\n"
+            for event in events
+        ] + [b"data: [DONE]\n\n"]
+        emitted: list[bytes] = []
+        outcome = gw_protocols.stream_chat_completions_as_responses(
+            _ChunkResponse(chunks),
+            "deepseek/deepseek-chat",
+            emitted.append,
+        )
+        self.assertEqual(outcome, "completed")
+        payloads = _sse_payloads(b"".join(emitted))
+        types = [item["type"] for item in payloads]
+        self.assertIn("response.reasoning_summary_text.delta", types)
+        self.assertIn("response.reasoning_text.delta", types)
+        self.assertIn("response.output_text.delta", types)
+        self.assertEqual(payloads[-1]["response"]["output_text"], "hi")
 
     def test_stream_anthropic_messages_as_responses(self):
         def sse(event: dict) -> bytes:
@@ -4832,6 +4965,7 @@ class UsageStatsUnitTests(unittest.TestCase):
         payloads = _sse_payloads(b"".join(emitted))
         types = [item["type"] for item in payloads]
         self.assertIn("response.reasoning_text.delta", types)
+        self.assertIn("response.reasoning_summary_text.delta", types)
         self.assertIn("response.output_text.delta", types)
         self.assertIn("response.function_call_arguments.delta", types)
         self.assertEqual(payloads[-1]["type"], "response.completed")
@@ -4842,6 +4976,7 @@ class UsageStatsUnitTests(unittest.TestCase):
         )
         self.assertEqual(response["output"][0]["encrypted_content"], "sig")
         self.assertEqual(response["output"][0]["content"][0]["text"], "think ")
+        self.assertEqual(response["output"][0]["summary"][0]["text"], "think ")
         self.assertEqual(response["output_text"], "hi")
         self.assertEqual(response["usage"]["input_tokens"], 90)
         self.assertEqual(response["usage"]["total_tokens"], 110)

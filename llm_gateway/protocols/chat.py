@@ -53,6 +53,73 @@ def _extract_text_from_content(content: Any) -> str:
     return json.dumps(content, ensure_ascii=False)
 
 
+def _chat_content_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return _extract_text_from_content(value)
+    return ""
+
+
+def _extract_chat_reasoning(message: dict[str, Any]) -> str:
+    for key in ("reasoning_content", "reasoning", "thinking"):
+        value = message.get(key)
+        if isinstance(value, str) and value:
+            return value
+    details = message.get("reasoning_details")
+    if isinstance(details, list):
+        parts: list[str] = []
+        for detail in details:
+            if not isinstance(detail, dict):
+                continue
+            text = detail.get("text") or detail.get("summary")
+            if isinstance(text, str) and text:
+                parts.append(text)
+        if parts:
+            return "".join(parts)
+    return ""
+
+
+def _chat_message_content_parts(
+    message: dict[str, Any],
+) -> list[dict[str, Any]]:
+    parts: list[dict[str, Any]] = []
+    content = message.get("content")
+    if isinstance(content, str):
+        if content:
+            parts.append(
+                {"type": "output_text", "text": content, "annotations": []}
+            )
+    elif isinstance(content, list):
+        for part in content:
+            if isinstance(part, str):
+                if part:
+                    parts.append(
+                        {"type": "output_text", "text": part, "annotations": []}
+                    )
+                continue
+            if not isinstance(part, dict):
+                continue
+            if str(part.get("type") or "") == "refusal":
+                refusal = str(part.get("refusal") or "")
+                if refusal:
+                    parts.append({"type": "refusal", "refusal": refusal})
+                continue
+            text = part.get("text")
+            if isinstance(text, str) and text:
+                parts.append(
+                    {"type": "output_text", "text": text, "annotations": []}
+                )
+    refusal = message.get("refusal")
+    if (
+        isinstance(refusal, str)
+        and refusal
+        and not any(part["type"] == "refusal" for part in parts)
+    ):
+        parts.append({"type": "refusal", "refusal": refusal})
+    return parts
+
+
 def _validate_responses_for_chat(payload: dict[str, Any]) -> None:
     for key in ("previous_response_id", "conversation"):
         if payload.get(key):
@@ -439,7 +506,10 @@ def _normalize_chat_usage(raw_usage: Any) -> dict[str, Any]:
     if not isinstance(raw_usage, dict):
         return {
             "input_tokens": 0,
-            "input_tokens_details": {"cached_tokens": 0},
+            "input_tokens_details": {
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+            },
             "output_tokens": 0,
             "output_tokens_details": {"reasoning_tokens": 0},
             "total_tokens": 0,
@@ -455,13 +525,36 @@ def _normalize_chat_usage(raw_usage: Any) -> dict[str, Any]:
     )
 
     cached_tokens = 0
+    cache_write_tokens = 0
     prompt_details = raw_usage.get("prompt_tokens_details") or raw_usage.get(
         "input_tokens_details"
     )
-    if isinstance(prompt_details, dict) and prompt_details.get("cached_tokens") is not None:
-        cached_tokens = int(prompt_details.get("cached_tokens") or 0)
-    elif raw_usage.get("prompt_cache_hit_tokens") is not None:
+    if isinstance(prompt_details, dict):
+        if prompt_details.get("cached_tokens") is not None:
+            cached_tokens = int(prompt_details.get("cached_tokens") or 0)
+        if prompt_details.get("cache_write_tokens") is not None:
+            cache_write_tokens = int(
+                prompt_details.get("cache_write_tokens") or 0
+            )
+    if not cached_tokens and raw_usage.get("prompt_cache_hit_tokens") is not None:
         cached_tokens = int(raw_usage.get("prompt_cache_hit_tokens") or 0)
+    if not cached_tokens and raw_usage.get("cache_read_input_tokens") is not None:
+        cached_tokens = int(raw_usage.get("cache_read_input_tokens") or 0)
+    if (
+        not cache_write_tokens
+        and raw_usage.get("cache_creation_input_tokens") is not None
+    ):
+        cache_write_tokens = int(
+            raw_usage.get("cache_creation_input_tokens") or 0
+        )
+    if (
+        raw_usage.get("prompt_tokens") is None
+        and raw_usage.get("input_tokens") is not None
+    ):
+        prompt_tokens = int(raw_usage.get("input_tokens") or 0) + cached_tokens
+        prompt_tokens += cache_write_tokens
+        if raw_usage.get("total_tokens") is None:
+            total_tokens = prompt_tokens + completion_tokens
 
     reasoning_tokens = 0
     comp_details = raw_usage.get("completion_tokens_details") or raw_usage.get(
@@ -475,7 +568,10 @@ def _normalize_chat_usage(raw_usage: Any) -> dict[str, Any]:
 
     return {
         "input_tokens": prompt_tokens,
-        "input_tokens_details": {"cached_tokens": cached_tokens},
+        "input_tokens_details": {
+            "cached_tokens": cached_tokens,
+            "cache_write_tokens": cache_write_tokens,
+        },
         "output_tokens": completion_tokens,
         "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
         "total_tokens": total_tokens,
@@ -515,7 +611,7 @@ def chat_completions_to_responses_json(
         else ""
     )
 
-    reasoning_content = message.get("reasoning_content")
+    reasoning_content = _extract_chat_reasoning(message)
     if isinstance(reasoning_content, str) and reasoning_content:
         output_items.append(
             {
@@ -526,22 +622,20 @@ def chat_completions_to_responses_json(
             }
         )
 
-    content = message.get("content")
-    if isinstance(content, str) and content:
-        output_text_parts.append(content)
+    message_parts = _chat_message_content_parts(message)
+    if message_parts:
+        output_text_parts.extend(
+            part["text"]
+            for part in message_parts
+            if part.get("type") == "output_text"
+        )
         output_items.append(
             {
                 "id": f"msg_{uuid.uuid4().hex[:20]}",
                 "type": "message",
                 "role": "assistant",
                 "status": "completed",
-                "content": [
-                    {
-                        "type": "output_text",
-                        "text": content,
-                        "annotations": [],
-                    }
-                ],
+                "content": message_parts,
             }
         )
 

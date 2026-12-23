@@ -6,7 +6,11 @@ import time
 import uuid
 from typing import Any, Callable
 
-from .chat import _normalize_chat_usage
+from .chat import (
+    _chat_content_text,
+    _extract_chat_reasoning,
+    _normalize_chat_usage,
+)
 from .common import (
     _custom_input_from_arguments,
     _resolve_tool_identity,
@@ -79,6 +83,7 @@ def stream_chat_completions_as_responses(
             "type": "reasoning",
             "status": "in_progress",
             "summary": [],
+            "content": [],
         }
         output_items.append(item)
         send_event(
@@ -119,11 +124,21 @@ def stream_chat_completions_as_responses(
                 "part": part,
             },
         )
+        send_event(
+            "response.reasoning_text.done",
+            {
+                "item_id": reasoning_item_id,
+                "output_index": reasoning_index,
+                "content_index": 0,
+                "text": full_text,
+            },
+        )
         completed_item = {
             "id": reasoning_item_id,
             "type": "reasoning",
             "status": "completed",
             "summary": [part],
+            "content": [{"type": "reasoning_text", "text": full_text}],
         }
         output_items[reasoning_index] = completed_item
         send_event(
@@ -399,7 +414,7 @@ def stream_chat_completions_as_responses(
             if not isinstance(delta, dict):
                 continue
 
-            reasoning_delta = delta.get("reasoning_content")
+            reasoning_delta = _extract_chat_reasoning(delta)
             if isinstance(reasoning_delta, str) and reasoning_delta:
                 ensure_reasoning_started()
                 reasoning_parts.append(reasoning_delta)
@@ -412,8 +427,17 @@ def stream_chat_completions_as_responses(
                         "delta": reasoning_delta,
                     },
                 )
+                send_event(
+                    "response.reasoning_text.delta",
+                    {
+                        "item_id": reasoning_item_id,
+                        "output_index": reasoning_index,
+                        "content_index": 0,
+                        "delta": reasoning_delta,
+                    },
+                )
 
-            content_delta = delta.get("content")
+            content_delta = _chat_content_text(delta.get("content"))
             if isinstance(content_delta, str) and content_delta:
                 ensure_message_started()
                 message_parts.append(content_delta)

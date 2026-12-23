@@ -465,12 +465,19 @@ def responses_to_anthropic_messages(
             elif item_type == "reasoning":
                 text = _reasoning_text(item)
                 signature = str(item.get("encrypted_content") or "")
-                if text or signature:
-                    block: dict[str, Any] = {"type": "thinking"}
-                    if text:
-                        block["thinking"] = text
-                    block["signature"] = signature
+                if text:
+                    block: dict[str, Any] = {
+                        "type": "thinking",
+                        "thinking": text,
+                        "signature": signature,
+                    }
                     _append_blocks(messages, "assistant", [block])
+                elif signature:
+                    _append_blocks(
+                        messages,
+                        "assistant",
+                        [{"type": "redacted_thinking", "data": signature}],
+                    )
             else:
                 role = str(item.get("role") or "user").strip().lower()
                 if role == "developer":
@@ -601,7 +608,9 @@ def anthropic_messages_to_responses_json(
                         "id": f"rs_{uuid.uuid4().hex[:20]}",
                         "type": "reasoning",
                         "status": "completed",
-                        "summary": [],
+                        "summary": (
+                            [{"type": "summary_text", "text": text}] if text else []
+                        ),
                         "content": [{"type": "reasoning_text", "text": text}],
                     }
                     if signature:
@@ -754,11 +763,12 @@ def stream_anthropic_messages_as_responses(
         kind = state["kind"]
         if kind == "thinking":
             text = "".join(state["text_parts"])
+            summary_part = {"type": "summary_text", "text": text}
             item: dict[str, Any] = {
                 "id": item_id,
                 "type": "reasoning",
                 "status": "completed",
-                "summary": [],
+                "summary": [summary_part],
                 "content": [{"type": "reasoning_text", "text": text}],
             }
             signature = state.get("signature") or ""
@@ -772,6 +782,24 @@ def stream_anthropic_messages_as_responses(
                     "output_index": output_index,
                     "content_index": 0,
                     "text": text,
+                },
+            )
+            send_event(
+                "response.reasoning_summary_text.done",
+                {
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "summary_index": 0,
+                    "text": text,
+                },
+            )
+            send_event(
+                "response.reasoning_summary_part.done",
+                {
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "summary_index": 0,
+                    "part": summary_part,
                 },
             )
             send_event(
@@ -886,6 +914,15 @@ def stream_anthropic_messages_as_responses(
                 "response.output_item.added",
                 {"output_index": output_index, "item": item},
             )
+            send_event(
+                "response.reasoning_summary_part.added",
+                {
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "summary_index": 0,
+                    "part": {"type": "summary_text", "text": ""},
+                },
+            )
             state = {
                 "kind": "thinking",
                 "item_id": item_id,
@@ -898,6 +935,15 @@ def stream_anthropic_messages_as_responses(
             if isinstance(initial, str) and initial:
                 state["text_parts"].append(initial)
                 send_event(
+                    "response.reasoning_summary_text.delta",
+                    {
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "summary_index": 0,
+                        "delta": initial,
+                    },
+                )
+                send_event(
                     "response.reasoning_text.delta",
                     {
                         "item_id": item_id,
@@ -907,6 +953,25 @@ def stream_anthropic_messages_as_responses(
                     },
                 )
             blocks[index] = state
+        elif block_type == "redacted_thinking":
+            item_id = f"rs_{uuid.uuid4().hex[:20]}"
+            item = {
+                "id": item_id,
+                "type": "reasoning",
+                "status": "completed",
+                "summary": [],
+                "content": [],
+                "encrypted_content": str(block.get("data") or ""),
+            }
+            output_items.append(item)
+            send_event(
+                "response.output_item.added",
+                {"output_index": output_index, "item": item},
+            )
+            send_event(
+                "response.output_item.done",
+                {"output_index": output_index, "item": item},
+            )
         elif block_type == "text":
             item_id = f"msg_{uuid.uuid4().hex[:20]}"
             item = {
@@ -1089,6 +1154,15 @@ def stream_anthropic_messages_as_responses(
                                     "item_id": state["item_id"],
                                     "output_index": state["output_index"],
                                     "content_index": 0,
+                                    "delta": text,
+                                },
+                            )
+                            send_event(
+                                "response.reasoning_summary_text.delta",
+                                {
+                                    "item_id": state["item_id"],
+                                    "output_index": state["output_index"],
+                                    "summary_index": 0,
                                     "delta": text,
                                 },
                             )
