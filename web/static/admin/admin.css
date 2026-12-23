@@ -152,11 +152,25 @@ tbody tr:last-child td { border-bottom: 0; }
   box-shadow: 0 0 0 3px var(--green-soft);
 }
 .visibility-marker.hide { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-soft); }
-.visibility-label {
-  display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
-  color: var(--muted); white-space: nowrap; cursor: help;
+.visibility-marker.disabled { background: var(--red); box-shadow: 0 0 0 3px var(--red-soft); }
+.col-visibility { min-width: 108px; }
+.visibility-toggle {
+  display: inline-flex; align-items: center; gap: 6px;
+  margin: -4px -6px; padding: 4px 6px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--muted); font: inherit; font-size: 12px;
+  white-space: nowrap; cursor: pointer;
+  transition: color .15s ease, background .15s ease;
 }
-.visibility-label.hide { color: var(--amber); }
+.visibility-toggle:hover { background: var(--control-hover); color: var(--accent); }
+.visibility-toggle:hover .visibility-marker { box-shadow: 0 0 0 3px var(--accent-soft); }
+.visibility-toggle.hide { color: var(--amber); }
+.visibility-toggle.hide:hover { background: var(--amber-soft); color: var(--amber); }
+.visibility-toggle.hide:hover .visibility-marker { box-shadow: 0 0 0 3px var(--amber-soft); }
+.visibility-toggle.disabled { color: var(--red); }
+.visibility-toggle.disabled:hover { background: var(--red-soft); color: var(--red); }
+.visibility-toggle.disabled:hover .visibility-marker { box-shadow: 0 0 0 3px var(--red-soft); }
+.visibility-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.visibility-toggle:disabled { opacity: .55; cursor: wait; }
 .protocol-tags { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 .protocol-tags .badge { margin: 0; }
 .col-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -167,6 +181,8 @@ tbody tr:last-child td { border-bottom: 0; }
 .price-slash { margin: 0 4px; color: var(--muted); font-weight: 400; }
 .price-note { margin-top: 3px; color: var(--muted); font-size: 11px; line-height: 1.45; }
 .col-expand { width: 44px; padding-left: 0; text-align: right; }
+.model-row.is-disabled .model-name,
+.model-row.is-disabled .model-slug { opacity: .55; }
 .expand-btn {
   display: inline-flex; align-items: center; justify-content: center;
   width: 28px; height: 28px; padding: 0; border: 1px solid transparent;

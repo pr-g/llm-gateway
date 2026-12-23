@@ -1037,7 +1037,8 @@ class ProxyMixin:
             self._send_protocol_error(
                 route,
                 404,
-                "no provider matched model; use <provider>/<model>",
+                "no provider matched model or model is disabled; "
+                "use <provider>/<model>",
                 error_type="invalid_request_error",
                 code="model_not_found",
             )

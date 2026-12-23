@@ -653,12 +653,19 @@ class CatalogSyncer:
         return cache
 
     def _fetch_provider_catalog_models(
-        self, force: bool = False
+        self,
+        force: bool = False,
+        allow_remote: bool = True,
     ) -> list[dict[str, object]]:
         collected: list[dict[str, object]] = []
         seen: set[str] = set()
         for provider in self.config.providers:
-            cache = self._refresh_provider_cache(provider, force=force)
+            if allow_remote:
+                cache = self._refresh_provider_cache(provider, force=force)
+            else:
+                cache = self.provider_cache.get(provider.id)
+                if cache is None:
+                    continue
             entries = copy.deepcopy(cache.models)
             apply_provider_model_defaults(provider, entries)
             for entry in entries:
@@ -728,22 +735,15 @@ class CatalogSyncer:
             )
         return changed
 
-    def _sync_locked(self, force: bool = False) -> dict[str, object]:
-        ttl = self._cache_ttl()
-        if (
-            not force
-            and self.cached_catalog is not None
-            and time.time() - self.cached_at < ttl
-        ):
-            return self.cached_catalog
-
+    def _build_catalog_locked(
+        self, provider_models: list[dict[str, object]]
+    ) -> dict[str, object]:
         target_path = (
             Path(self.config.codex_catalog_path)
             if self.config.codex_catalog_path
             else None
         )
         existing = self._load_json(target_path) if target_path else None
-        provider_models = self._fetch_provider_catalog_models(force=force)
         catalog = build_codex_catalog(
             provider_models=provider_models,
             existing_catalog=existing,
@@ -769,9 +769,31 @@ class CatalogSyncer:
         self.cached_at = time.time()
         return catalog
 
+    def _sync_locked(self, force: bool = False) -> dict[str, object]:
+        ttl = self._cache_ttl()
+        if (
+            not force
+            and self.cached_catalog is not None
+            and time.time() - self.cached_at < ttl
+        ):
+            return self.cached_catalog
+        provider_models = self._fetch_provider_catalog_models(force=force)
+        return self._build_catalog_locked(provider_models)
+
     def sync(self, force: bool = False) -> dict[str, object]:
         with self.lock:
             return self._sync_locked(force)
+
+    def rebuild_catalog_from_cache(self) -> dict[str, object]:
+        with self.lock:
+            provider_models = self._fetch_provider_catalog_models(
+                force=False, allow_remote=False
+            )
+            if not provider_models:
+                provider_models = self._fetch_provider_catalog_models(
+                    force=False
+                )
+            return self._build_catalog_locked(provider_models)
 
     def codex_catalog(self, force: bool = False) -> dict[str, object]:
         with self.lock:
@@ -797,6 +819,14 @@ class CatalogSyncer:
                 }
                 for provider_id, item in self.provider_cache.items()
             }
+
+    def all_provider_models(
+        self, force: bool = False, allow_remote: bool = True
+    ) -> list[dict[str, Any]]:
+        with self.lock:
+            return self._fetch_provider_catalog_models(
+                force=force, allow_remote=allow_remote
+            )
 
     def start_background_loop(self) -> None:
         interval = self.config.catalog_refresh_interval_sec

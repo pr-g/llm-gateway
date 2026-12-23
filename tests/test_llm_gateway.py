@@ -77,6 +77,7 @@ class _PrimaryUpstream(BaseHTTPRequestHandler):
     received_auth: list[str] = []
     received_paths: list[str] = []
     received_bodies: list[dict] = []
+    received_model_requests: list[str] = []
 
     def log_message(self, *args: object) -> None:
         pass
@@ -93,6 +94,7 @@ class _PrimaryUpstream(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/v1/models":
+            self.received_model_requests.append(self.path)
             self._send_json(
                 {
                     "object": "list",
@@ -103,6 +105,7 @@ class _PrimaryUpstream(BaseHTTPRequestHandler):
             )
             return
         if self.path == "/v1/model_catalog.json":
+            self.received_model_requests.append(self.path)
             self._send_json(
                 {
                     "models": [
@@ -5702,6 +5705,7 @@ class EndToEndGatewayTests(unittest.TestCase):
         _PrimaryUpstream.received_auth.clear()
         _PrimaryUpstream.received_paths.clear()
         _PrimaryUpstream.received_bodies.clear()
+        _PrimaryUpstream.received_model_requests.clear()
         _DeepSeekUpstream.received_headers.clear()
         _DeepSeekUpstream.received_bodies.clear()
         _DeepSeekUpstream.received_paths.clear()
@@ -6557,6 +6561,9 @@ class EndToEndGatewayTests(unittest.TestCase):
                 self.assertIn("model-filter-bar", admin_css)
                 self.assertIn("catalog-table", admin_css)
                 self.assertIn("model-detail-panel", admin_css)
+                self.assertIn("visibility-toggle", admin_js)
+                self.assertIn("visibility-toggle", admin_css)
+                self.assertIn("/api/admin/models/visibility", admin_js)
                 self.assertIn("minimumFractionDigits: 2", admin_js)
                 self.assertIn("Responses 转 Chat", admin_i18n)
                 self.assertIn("会出现在客户端模型列表", admin_i18n)
@@ -7018,6 +7025,78 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertTrue(storage["incremental_auto_vacuum"])
         self.assertEqual(storage["rows"], 1)
         self.assertEqual(storage["retention_days"], 90)
+
+    def test_model_catalog_downstream_visibility_switch(self):
+        status, _, body = self.gateway.get("/api/admin/overview")
+        self.assertEqual(status, 200)
+        overview = json.loads(body)
+        targets = [
+            item
+            for item in overview.get("models", [])
+            if item.get("enabled", True)
+            and str(item.get("slug") or "").startswith("deepseek/")
+        ]
+        self.assertTrue(targets)
+        slug = str(targets[0]["slug"])
+        model_requests_before = len(
+            _PrimaryUpstream.received_model_requests
+        )
+
+        status, _, body = self.gateway.post(
+            "/api/admin/models/visibility",
+            {"model": slug, "enabled": False},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            len(_PrimaryUpstream.received_model_requests),
+            model_requests_before,
+        )
+        result = json.loads(body)
+        self.assertFalse(result["enabled"])
+        self.assertTrue(result["excluded"])
+        config = json.loads(
+            self.gateway.config_path.read_text(encoding="utf-8")
+        )
+        self.assertIn(slug, config.get("excluded_models", []))
+
+        _, _, body = self.gateway.get("/v1/models")
+        ids = {item["id"] for item in json.loads(body)["data"]}
+        self.assertNotIn(slug, ids)
+        _, _, body = self.gateway.get("/v1/model_catalog.json")
+        catalog_slugs = {
+            item["slug"] for item in json.loads(body).get("models", [])
+        }
+        self.assertNotIn(slug, catalog_slugs)
+        status, _, body = self.gateway.get("/api/admin/overview")
+        self.assertEqual(status, 200)
+        admin_models = {
+            item["slug"]: item
+            for item in json.loads(body).get("models", [])
+        }
+        self.assertIn(slug, admin_models)
+        self.assertFalse(admin_models[slug]["enabled"])
+        status, _, body = self.gateway.post(
+            "/v1/chat/completions",
+            {
+                "model": slug,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        self.assertEqual(status, 404, body)
+
+        status, _, body = self.gateway.post(
+            "/api/admin/models/visibility",
+            {"model": slug, "enabled": True},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertTrue(json.loads(body)["enabled"])
+        config = json.loads(
+            self.gateway.config_path.read_text(encoding="utf-8")
+        )
+        self.assertNotIn(slug, config.get("excluded_models", []))
+        _, _, body = self.gateway.get("/v1/models")
+        ids = {item["id"] for item in json.loads(body)["data"]}
+        self.assertIn(slug, ids)
 
 
 class QuotaEnforcementTests(unittest.TestCase):

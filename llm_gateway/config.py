@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
@@ -20,7 +21,7 @@ from .constants import (
 )
 from .pricing import PricingTable
 from .providers import ProviderSpec, parse_provider_dict
-from .routing import RouteDecision
+from .routing import RouteDecision, is_model_excluded
 from .runtime import expand_path
 from .stats.quota import parse_quota_rules
 
@@ -55,6 +56,7 @@ class Config:
         self.path = Path(path).expanduser()
         raw = json.loads(self.path.read_text(encoding="utf-8"))
         self.raw = raw
+        self._config_write_lock = threading.Lock()
 
         listen = raw.get("listen", {})
         self.listen_host = str(listen.get("host", "127.0.0.1"))
@@ -491,6 +493,49 @@ class Config:
                 return provider
         return None
 
+    def _write_config(self, raw: dict[str, object]) -> None:
+        rendered = json.dumps(raw, ensure_ascii=False, indent=2) + "\n"
+        try:
+            mode = self.path.stat().st_mode & 0o777
+        except OSError:
+            mode = 0o600
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self.path.name}.", dir=str(self.path.parent)
+        )
+        try:
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(rendered.encode("utf-8"))
+            os.replace(tmp_name, self.path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def set_model_excluded(self, model_id: object, excluded: bool) -> bool:
+        value = str(model_id or "").strip()
+        if not value:
+            raise ValueError("model is required")
+        with self._config_write_lock:
+            current = [
+                str(item).strip()
+                for item in (self.raw.get("excluded_models") or [])
+                if str(item).strip()
+            ]
+            if excluded:
+                if value not in current:
+                    current.append(value)
+            else:
+                current = [item for item in current if item != value]
+            updated = copy.deepcopy(self.raw)
+            updated["excluded_models"] = current
+            self._write_config(updated)
+            self.raw = updated
+            self.excluded_models = set(current)
+            return not is_model_excluded(value, self.excluded_models)
+
     def match_provider(self, model: object) -> ProviderSpec | None:
         value = str(model or "").strip()
         if not value:
@@ -511,6 +556,8 @@ class Config:
             value = self.default_model
         if value in self.model_aliases:
             value = self.model_aliases[value]
+        if is_model_excluded(value, self.excluded_models):
+            return None
 
         provider = self.match_provider(value)
         if (
@@ -524,6 +571,8 @@ class Config:
 
         upstream_model = provider.rewrite_model(value)
         canonical = provider.canonical_model_name(value, upstream_model)
+        if is_model_excluded(canonical, self.excluded_models):
+            return None
         return RouteDecision(
             provider=provider,
             requested_model=value,

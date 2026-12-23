@@ -4,7 +4,6 @@ const page = pathName.startsWith('/admin/')
   : (pathName === '/token' || pathName === '/token.html' ? 'api-keys' : 'providers');
 const app = document.getElementById('app');
 const banner = document.getElementById('banner');
-const refreshModelsBtn = document.getElementById('refreshModelsBtn');
 const themeToggle = document.getElementById('themeToggle');
 const THEME_KEY = 'llm-gateway-theme';
 const LANG_KEY = 'llm-gateway-lang';
@@ -13,6 +12,7 @@ let overview = null;
 let modelSearch = '';
 let modelProvider = '';
 const expandedModels = new Set();
+const pendingModelToggles = new Set();
 let currentLang = document.documentElement.dataset.lang === 'en' ? 'en' : 'zh';
 
 function t(key, vars) {
@@ -235,17 +235,6 @@ function visibilityInfo(value) {
   }[normalized] || { label: normalized, title: normalized };
   return { normalized, label: info.label, title: info.title };
 }
-function visibilityMarker(value) {
-  const info = visibilityInfo(value);
-  const tone = info.normalized === 'hide' ? 'hide' : 'list';
-  return `<span class="visibility-marker ${tone}" aria-hidden="true"></span>`;
-}
-function visibilityLabel(value) {
-  const info = visibilityInfo(value);
-  const tone = info.normalized === 'hide' ? 'hide' : 'list';
-  const title = t('visibility.title', { label: info.label, title: info.title });
-  return `<span class="visibility-label ${tone}" title="${esc(title)}">${visibilityMarker(value)}<span>${esc(info.label)}</span></span>`;
-}
 function badge(text, tone = '') {
   return `<span class="badge ${tone}">${esc(text)}</span>`;
 }
@@ -270,23 +259,6 @@ async function load() {
   } catch (err) {
     app.innerHTML = `<div class="card empty">${esc(t('loadFailed', { message: err.message }))}</div>`;
     showBanner(err.message, 'error');
-  }
-}
-async function refreshModels() {
-  refreshModelsBtn.disabled = true;
-  showBanner(t('refreshingModels'), 'warn');
-  try {
-    const result = await getJSON('/api/models/refresh', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: '{}'
-    });
-    await load();
-    showBanner(t('modelsRefreshed', { count: result.count || 0 }), 'ok');
-  } catch (err) {
-    showBanner(t('modelsRefreshFailed', { message: err.message }), 'error');
-  } finally {
-    refreshModelsBtn.disabled = false;
   }
 }
 function renderProviders(data) {
@@ -418,6 +390,7 @@ function reasoningChips(levels) {
 }
 function modelRow(model) {
   const open = expandedModels.has(model.slug);
+  const enabled = model.enabled !== false;
   const name = shortModelName(model);
   const displayTitle = [model.display_name, model.description].filter(Boolean).join(currentLang === 'zh' ? '：' : ': ');
   const native = (model.native_protocols || []).map(protocolBadge).join('') || `<span class="meta">${esc(t('model.notDeclared'))}</span>`;
@@ -427,7 +400,8 @@ function modelRow(model) {
   const compatCount = (model.compatibility || []).length;
   const exactContext = fmtExactNumber(model.context_window);
   const exactOutput = fmtExactNumber(model.max_output_tokens);
-  return `<tr class="model-row${open ? ' is-open' : ''}" data-model="${esc(model.slug)}">
+  const availability = modelAvailabilityHtml(name, model.slug, model.visibility, enabled);
+  return `<tr class="model-row${open ? ' is-open' : ''}${enabled ? '' : ' is-disabled'}" data-model="${esc(model.slug)}" data-visibility="${esc(model.visibility || 'list')}">
       <td class="col-model">
         <div class="model-name" title="${esc(displayTitle)}">${esc(name)}</div>
         <code class="model-slug">${esc(model.slug)}</code>
@@ -436,16 +410,30 @@ function modelRow(model) {
         <div class="protocol-tags">${native}${inference}</div>
         ${compatCount ? `<div class="model-compat-note">${esc(t('model.compatRoutes', { count: compatCount }))}</div>` : ''}
       </td>
-      <td class="col-visibility">${visibilityLabel(model.visibility)}</td>
+      <td class="col-visibility">${availability}</td>
       <td class="col-num" title="${esc(exactContext ? `${exactContext} tokens` : '')}">${esc(fmtTokens(model.context_window))}</td>
       <td class="col-num" title="${esc(exactOutput ? `${exactOutput} tokens` : '')}">${esc(fmtTokens(model.max_output_tokens))}</td>
       <td class="col-modality">${esc(modalityText(model.input_modalities))}</td>
       <td class="col-reasoning">${esc(reasoningText(model.supported_reasoning_levels))}</td>
       <td class="col-price">${pricingSummary(model.pricing)}</td>
       <td class="col-expand"><button class="expand-btn" type="button" aria-expanded="${open}" aria-label="${esc(open ? t('model.collapse', { name }) : t('model.expand', { name }))}" title="${esc(open ? t('model.collapseTitle') : t('model.expandTitle'))}">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
-      </button></td>
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+        </button></td>
     </tr>`;
+}
+function modelAvailabilityHtml(name, slug, visibility, enabled) {
+  const switchLabel = enabled
+    ? t('model.switchAriaDisable', { name })
+    : t('model.switchAriaEnable', { name });
+  const switchTitle = enabled
+    ? t('model.switchDisableTitle')
+    : t('model.switchEnableTitle');
+  const info = enabled ? visibilityInfo(visibility) : { normalized: 'disabled', label: t('visibility.disabled') };
+  const tone = info.normalized === 'list' ? 'list' : (info.normalized === 'hide' ? 'hide' : 'disabled');
+  return `<button class="visibility-toggle ${tone}" type="button" role="switch" aria-checked="${enabled}" aria-label="${esc(switchLabel)}" title="${esc(switchTitle)}" data-action="toggle-model" data-model="${esc(slug)}" data-enabled="${enabled}">
+    <span class="visibility-marker ${tone === 'list' ? '' : tone}" aria-hidden="true"></span>
+    <span>${esc(info.label)}</span>
+  </button>`;
 }
 function modelDetailRow(model) {
   const open = expandedModels.has(model.slug);
@@ -590,6 +578,47 @@ function toggleModelRow(row) {
     button.title = open ? t('model.collapseTitle') : t('model.expandTitle');
   }
 }
+async function toggleModelVisibility(button) {
+  const slug = button.dataset.model;
+  const nextEnabled = button.dataset.enabled !== 'true';
+  if (!slug || pendingModelToggles.has(slug)) return;
+  pendingModelToggles.add(slug);
+  const model = (overview?.models || []).find((item) => item.slug === slug);
+  const previousEnabled = model ? model.enabled !== false : !nextEnabled;
+  const row = button.closest('tr.model-row');
+  if (model) model.enabled = nextEnabled;
+  updateModelRowState(row, nextEnabled);
+  try {
+    const result = await getJSON('/api/admin/models/visibility', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: slug, enabled: nextEnabled }),
+    });
+    const actualEnabled = result && typeof result.enabled === 'boolean' ? result.enabled : nextEnabled;
+    if (model) model.enabled = actualEnabled;
+    if (actualEnabled !== nextEnabled) updateModelRowState(row, actualEnabled);
+    showBanner(t(actualEnabled ? 'catalog.modelEnabled' : 'catalog.modelDisabled', { model: slug }), 'ok');
+  } catch (err) {
+    if (model) model.enabled = previousEnabled;
+    updateModelRowState(row, previousEnabled);
+    showBanner(t('catalog.modelUpdateFailed', { message: err.message }), 'error');
+  } finally {
+    pendingModelToggles.delete(slug);
+  }
+}
+function updateModelRowState(row, enabled) {
+  if (!row) return;
+  const name = row.querySelector('.model-name')?.textContent || '';
+  const slug = row.dataset.model || '';
+  const visibility = row.dataset.visibility || 'list';
+  row.classList.toggle('is-disabled', !enabled);
+  const statusCell = row.querySelector('.col-visibility');
+  if (statusCell) {
+    statusCell.innerHTML = modelAvailabilityHtml(name, slug, visibility, enabled);
+    const nextSwitch = statusCell.querySelector('[data-action="toggle-model"]');
+    if (nextSwitch) nextSwitch.focus();
+  }
+}
 function renderModels(data) {
   const allModels = data.models || [];
   const directory = providerDirectory(data);
@@ -640,6 +669,12 @@ function renderModels(data) {
       providerSelect.value = '';
       updateResults();
       searchInput.focus();
+      return;
+    }
+    const toggle = event.target.closest('[data-action="toggle-model"]');
+    if (toggle) {
+      event.stopPropagation();
+      toggleModelVisibility(toggle);
       return;
     }
     const row = event.target.closest('tr.model-row');
@@ -1133,7 +1168,6 @@ function render() {
   else if (page === 'api-keys') renderApiKeys(overview);
   else renderProviders(overview);
 }
-refreshModelsBtn.addEventListener('click', refreshModels);
 document.getElementById('reloadBtn').addEventListener('click', () => {
   showBanner(t('reloading'), 'warn');
   load().then(() => showBanner(t('reloaded'), 'ok'));

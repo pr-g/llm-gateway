@@ -570,6 +570,86 @@ class GatewayHandler(ProxyMixin, BaseHTTPRequestHandler):
             self._send_json(200, {"count": len(slugs), "models": slugs})
             return
 
+        if route == "/api/admin/models/visibility":
+            model_id = str(payload.get("model") or "").strip()
+            enabled = payload.get("enabled")
+            if not model_id or not isinstance(enabled, bool):
+                self._send_json(
+                    400,
+                    {
+                        "error": {
+                            "message": "model and boolean enabled are required",
+                            "type": "invalid_request_error",
+                        }
+                    },
+                )
+                return
+            try:
+                known = {
+                    str(item.get("slug") or "").strip()
+                    for item in self.syncer.all_provider_models(
+                        force=False, allow_remote=False
+                    )
+                    if isinstance(item, dict)
+                }
+            except Exception:
+                known = set()
+            if not known:
+                try:
+                    known = {
+                        str(item.get("slug") or "").strip()
+                        for item in self.syncer.all_provider_models(
+                            force=False
+                        )
+                        if isinstance(item, dict)
+                    }
+                except Exception:
+                    known = set()
+            if model_id not in known:
+                self._send_json(
+                    404,
+                    {
+                        "error": {
+                            "message": f"model not found: {model_id}",
+                            "type": "invalid_request_error",
+                        }
+                    },
+                )
+                return
+            try:
+                is_enabled = self.config.set_model_excluded(
+                    model_id, not enabled
+                )
+                catalog = self.syncer.rebuild_catalog_from_cache()
+            except Exception as exc:
+                LOG.warning("model visibility update failed", exc_info=True)
+                self._send_json(
+                    500,
+                    {
+                        "error": {
+                            "message": str(exc),
+                            "type": "api_error",
+                        }
+                    },
+                )
+                return
+            count = sum(
+                1
+                for item in (catalog.get("models") or [])
+                if isinstance(item, dict)
+                and str(item.get("visibility") or "list") != "hide"
+            )
+            self._send_json(
+                200,
+                {
+                    "model": model_id,
+                    "enabled": is_enabled,
+                    "excluded": not is_enabled,
+                    "count": count,
+                },
+            )
+            return
+
         client = detect_client(self.headers.get("User-Agent", ""))
         token_label = self._resolve_token_label()
         try:

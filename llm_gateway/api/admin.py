@@ -9,7 +9,11 @@ from ..config import Config
 from ..constants import LOG
 from ..model_metadata import normalize_reasoning_levels, positive_int
 from ..protocols.registry import adapters_for_inbound
-from ..routing import public_endpoint_url, route_for_protocol
+from ..routing import (
+    is_model_excluded,
+    public_endpoint_url,
+    route_for_protocol,
+)
 from ..stats import StatsStore
 
 
@@ -32,6 +36,23 @@ def build_admin_overview(
     raw_models = catalog.get("models") if isinstance(catalog, dict) else []
     if not isinstance(raw_models, list):
         raw_models = []
+    else:
+        raw_models = list(raw_models)
+    seen_slugs = {
+        str(item.get("slug") or "").strip()
+        for item in raw_models
+        if isinstance(item, dict)
+    }
+    try:
+        for item in syncer.all_provider_models(force=False):
+            if not isinstance(item, dict):
+                continue
+            slug = str(item.get("slug") or "").strip()
+            if slug and slug not in seen_slugs:
+                raw_models.append(item)
+                seen_slugs.add(slug)
+    except Exception:
+        LOG.warning("admin provider model snapshot failed", exc_info=True)
     models: list[dict[str, Any]] = []
     provider_model_counts: dict[str, int] = {}
     for raw_model in raw_models:
@@ -88,6 +109,7 @@ def build_admin_overview(
         provider_model_counts[provider.id] = (
             provider_model_counts.get(provider.id, 0) + 1
         )
+        enabled = not is_model_excluded(slug, config.excluded_models)
         reasoning_levels = normalize_reasoning_levels(
             raw_model.get("supported_reasoning_levels")
         )
@@ -98,6 +120,7 @@ def build_admin_overview(
                 "description": str(raw_model.get("description") or ""),
                 "provider": provider.id,
                 "provider_name": provider.display_name,
+                "enabled": enabled,
                 "visibility": str(raw_model.get("visibility") or "list"),
                 "native_protocols": native_protocols,
                 "compatibility": compatibility,
