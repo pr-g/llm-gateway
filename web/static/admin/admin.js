@@ -3,7 +3,6 @@ const page = pathName.startsWith('/admin/')
   ? pathName.split('/')[2]
   : (pathName === '/token' || pathName === '/token.html' ? 'api-keys' : 'providers');
 const app = document.getElementById('app');
-const banner = document.getElementById('banner');
 const refreshModelsBtn = document.getElementById('refreshModelsBtn');
 const themeToggle = document.getElementById('themeToggle');
 const THEME_KEY = 'llm-gateway-theme';
@@ -237,9 +236,15 @@ function visibilityInfo(value) {
 function badge(text, tone = '') {
   return `<span class="badge ${tone}">${esc(text)}</span>`;
 }
-function showBanner(text, type = '') {
-  banner.textContent = text;
-  banner.className = `banner show ${type}`.trim();
+function showToast(text, tone = '', options = {}) {
+  return window.LLMGatewayToast.show(text, {
+    tone,
+    closeLabel: t('toast.dismiss'),
+    ...options
+  });
+}
+function dismissToasts() {
+  window.LLMGatewayToast.dismissAll();
 }
 async function getJSON(url, options) {
   const res = await fetch(url, { cache: 'no-store', ...(options || {}) });
@@ -257,13 +262,13 @@ async function load() {
     render();
   } catch (err) {
     app.innerHTML = `<div class="card empty">${esc(t('loadFailed', { message: err.message }))}</div>`;
-    showBanner(err.message, 'error');
+    showToast(t('loadFailed', { message: err.message }), 'error');
   }
 }
 async function refreshModels() {
   if (!refreshModelsBtn) return;
   refreshModelsBtn.disabled = true;
-  showBanner(t('refreshingModels'), 'warn');
+  showToast(t('refreshingModels'), 'warn', { key: 'models-refresh', duration: 0 });
   try {
     const result = await getJSON('/api/models/refresh', {
       method: 'POST',
@@ -271,9 +276,9 @@ async function refreshModels() {
       body: '{}'
     });
     await load();
-    showBanner(t('modelsRefreshed', { count: result.count || 0 }), 'ok');
+    showToast(t('modelsRefreshed', { count: result.count || 0 }), 'ok', { key: 'models-refresh' });
   } catch (err) {
-    showBanner(t('modelsRefreshFailed', { message: err.message }), 'error');
+    showToast(t('modelsRefreshFailed', { message: err.message }), 'error', { key: 'models-refresh' });
   } finally {
     refreshModelsBtn.disabled = false;
   }
@@ -639,11 +644,15 @@ async function toggleModelVisibility(button) {
     const actualEnabled = result && typeof result.enabled === 'boolean' ? result.enabled : nextEnabled;
     if (model) model.enabled = actualEnabled;
     if (actualEnabled !== nextEnabled) updateModelRowState(row, actualEnabled);
-    showBanner(t(actualEnabled ? 'catalog.modelEnabled' : 'catalog.modelDisabled', { model: slug }), 'ok');
+    showToast(t(actualEnabled ? 'catalog.modelEnabled' : 'catalog.modelDisabled', { model: slug }), 'ok', {
+      key: `model-toggle:${slug}`
+    });
   } catch (err) {
     if (model) model.enabled = previousEnabled;
     updateModelRowState(row, previousEnabled);
-    showBanner(t('catalog.modelUpdateFailed', { message: err.message }), 'error');
+    showToast(t('catalog.modelUpdateFailed', { message: err.message }), 'error', {
+      key: `model-toggle:${slug}`
+    });
   } finally {
     pendingModelToggles.delete(slug);
   }
@@ -1117,11 +1126,11 @@ function renderApiKeys(data) {
       event.preventDefault();
       const label = labelInput.value.trim();
       if (!label) {
-        showBanner(t('apikey.nameRequired'), 'error');
+        showToast(t('apikey.nameRequired'), 'error');
         return;
       }
       applyBtn.disabled = true;
-      showBanner('');
+      dismissToasts();
       try {
         const response = await fetch('/api/access/apply', {
           method: 'POST',
@@ -1152,10 +1161,10 @@ function renderApiKeys(data) {
           renderTokenHistory();
         }
         result.classList.add('show');
-        showBanner(t('apikey.issuedBanner'), 'ok');
+        showToast(t('apikey.issuedBanner'), 'ok');
         result.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       } catch (err) {
-        showBanner(t('apikey.applyFailed', { message: err.message || t('apikey.retry') }), 'error');
+        showToast(t('apikey.applyFailed', { message: err.message || t('apikey.retry') }), 'error');
       } finally {
         applyBtn.disabled = false;
       }
@@ -1174,7 +1183,7 @@ function renderApiKeys(data) {
     if (!window.confirm(t('apikey.revokeConfirm', { label: token.label }))) return;
     button.disabled = true;
     button.textContent = t('apikey.revoking');
-    showBanner('');
+    dismissToasts();
     try {
       const payload = await getJSON('/api/access/revoke', {
         method: 'POST',
@@ -1190,10 +1199,10 @@ function renderApiKeys(data) {
         }
       }
       renderTokenHistory();
-      showBanner(t('apikey.revokedBanner', { label: token.label }), 'ok');
+      showToast(t('apikey.revokedBanner', { label: token.label }), 'ok');
     } catch (err) {
       renderTokenHistory();
-      showBanner(t('apikey.revokeFailed', { message: err.message || t('apikey.retry') }), 'error');
+      showToast(t('apikey.revokeFailed', { message: err.message || t('apikey.retry') }), 'error');
     }
   });
 }

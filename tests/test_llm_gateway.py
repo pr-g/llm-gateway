@@ -6541,6 +6541,20 @@ class EndToEndGatewayTests(unittest.TestCase):
         self.assertIn("--on-accent", theme_css)
         self.assertIn(":focus-visible", theme_css)
         self.assertIn("position: sticky; top: 0; z-index: 20;", theme_css)
+        _, toast_css_headers, toast_css_body = self.gateway.get(
+            "/static/shared/toast.css"
+        )
+        self.assertIn("text/css", toast_css_headers.get("content-type", ""))
+        self.assertIn(".toast-region", toast_css_body.decode("utf-8"))
+        _, toast_js_headers, toast_js_body = self.gateway.get(
+            "/static/shared/toast.js"
+        )
+        self.assertIn(
+            "javascript", toast_js_headers.get("content-type", "")
+        )
+        self.assertIn(
+            "LLMGatewayToast", toast_js_body.decode("utf-8")
+        )
         self.assertIn("overscroll-behavior-x: contain", admin_css)
         self.assertNotIn("overscroll-behavior: contain", admin_css)
         self.assertIn("scrollbar-gutter: stable", admin_css)
@@ -6551,6 +6565,8 @@ class EndToEndGatewayTests(unittest.TestCase):
             "javascript", admin_js_headers.get("content-type", "")
         )
         admin_js = admin_js_body.decode("utf-8")
+        self.assertIn("showToast", admin_js)
+        self.assertNotIn("showBanner", admin_js)
         _, _, admin_i18n_body = self.gateway.get(
             "/static/admin/i18n.js"
         )
@@ -6599,7 +6615,15 @@ class EndToEndGatewayTests(unittest.TestCase):
                 )
                 self.assertRegex(
                     page,
+                    r'href="/static/shared/toast\.css\?v=[0-9a-f]{12}"',
+                )
+                self.assertRegex(
+                    page,
                     r'src="/static/admin/admin\.js\?v=[0-9a-f]{12}"',
+                )
+                self.assertRegex(
+                    page,
+                    r'src="/static/shared/toast\.js\?v=[0-9a-f]{12}"',
                 )
             if path == "/admin/api-keys":
                 self.assertIn('data-page="api-keys"', page)

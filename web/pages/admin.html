@@ -7,6 +7,7 @@
   <title data-i18n="docTitle">LLM Gateway 管理中心</title>
   <script src="/static/shared/bootstrap.js"></script>
   <link rel="stylesheet" href="/static/shared/theme.css" />
+  <link rel="stylesheet" href="/static/shared/toast.css" />
   <link rel="stylesheet" href="/static/admin/admin.css" />
 </head>
 <body>
@@ -42,11 +43,12 @@
     <a href="/admin/api-keys" data-page="api-keys" data-i18n="nav.apiKeys">申请 API Key</a>
   </nav>
   </header>
-  <div class="banner" id="banner"></div>
   <div id="app"><div class="card empty" data-i18n="loadingGateway">正在读取网关信息…</div></div>
   <div class="foot" data-i18n="footer">管理页只展示非敏感配置；密钥、API Key 和额外请求头不会出现在这里。</div>
 </div>
+<div class="toast-region" id="toastRegion" aria-live="polite" aria-relevant="additions"></div>
 <script src="/static/admin/i18n.js"></script>
+<script src="/static/shared/toast.js"></script>
 <script src="/static/admin/admin.js"></script>
 </body>
 </html>
