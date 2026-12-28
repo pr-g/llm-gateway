@@ -36,6 +36,7 @@ class StatsStore(StatsQueryMixin):
         client TEXT NOT NULL,
         token_label TEXT NOT NULL DEFAULT 'legacy',
         status INTEGER NOT NULL,
+        forwarded INTEGER NOT NULL DEFAULT 0,
         ok INTEGER NOT NULL,
         outcome TEXT NOT NULL DEFAULT '',
         usage_reported INTEGER NOT NULL DEFAULT 0,
@@ -171,6 +172,14 @@ class StatsStore(StatsQueryMixin):
                     conn.execute(
                         f"ALTER TABLE usage_events ADD COLUMN {column} {definition}"
                     )
+            if "forwarded" not in columns:
+                conn.execute(
+                    "ALTER TABLE usage_events ADD COLUMN forwarded "
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
+                conn.execute(
+                    "UPDATE usage_events SET forwarded = 1 WHERE status != 429"
+                )
             record_columns = {
                 str(row["name"])
                 for row in conn.execute(
@@ -386,11 +395,14 @@ class StatsStore(StatsQueryMixin):
         month_map: dict[tuple[str, str], _BucketCounter] = {}
         for row in conn.execute(
             """
-            SELECT provider, model, COUNT(*) AS reqs,
+            SELECT provider, model,
+                   COALESCE(
+                       SUM(CASE WHEN forwarded = 1 THEN 1 ELSE 0 END), 0
+                   ) AS reqs,
                    COALESCE(SUM(total_tokens), 0) AS toks,
                    COALESCE(SUM(cost), 0.0) AS cost
             FROM usage_events
-            WHERE day = ? AND status != 429
+            WHERE day = ?
             GROUP BY provider, model
             """,
             (day,),
@@ -404,11 +416,14 @@ class StatsStore(StatsQueryMixin):
             )
         for row in conn.execute(
             """
-            SELECT provider, model, COUNT(*) AS reqs,
+            SELECT provider, model,
+                   COALESCE(
+                       SUM(CASE WHEN forwarded = 1 THEN 1 ELSE 0 END), 0
+                   ) AS reqs,
                    COALESCE(SUM(total_tokens), 0) AS toks,
                    COALESCE(SUM(cost), 0.0) AS cost
             FROM usage_events
-            WHERE month = ? AND status != 429
+            WHERE month = ?
             GROUP BY provider, model
             """,
             (month,),
@@ -530,7 +545,8 @@ class StatsStore(StatsQueryMixin):
                 """
                 INSERT INTO usage_events (
                     request_id, ts, day, month, provider, model, upstream_model, route,
-                    upstream_protocol, adapter, client, token_label, status, ok,
+                    upstream_protocol, adapter, client, token_label, status,
+                    forwarded, ok,
                     outcome, usage_reported, error_type, reasoning_effort,
                     duration_ms, ttft_ms,
                     input_tokens, uncached_input_tokens, cache_read_tokens,
@@ -538,7 +554,8 @@ class StatsStore(StatsQueryMixin):
                     total_tokens, cost, currency, quota_status, quota_rule
                 ) VALUES (
                     :request_id, :ts, :day, :month, :provider, :model, :upstream_model, :route,
-                    :upstream_protocol, :adapter, :client, :token_label, :status, :ok,
+                    :upstream_protocol, :adapter, :client, :token_label, :status,
+                    :forwarded, :ok,
                     :outcome, :usage_reported, :error_type, :reasoning_effort,
                     :duration_ms, :ttft_ms,
                     :input_tokens, :uncached_input_tokens, :cache_read_tokens,
@@ -755,6 +772,7 @@ class StatsStore(StatsQueryMixin):
         client: str,
         status: int,
         duration_ms: int,
+        forwarded: bool = True,
         metrics: UsageMetrics | None = None,
         upstream_protocol: str = "",
         adapter: str = "",
@@ -807,6 +825,7 @@ class StatsStore(StatsQueryMixin):
             "client": client,
             "token_label": str(token_label or "legacy"),
             "status": int(status),
+            "forwarded": 1 if forwarded else 0,
             "ok": ok,
             "outcome": resolved_outcome,
             "usage_reported": 1 if usage.has_usage else 0,
@@ -829,18 +848,19 @@ class StatsStore(StatsQueryMixin):
             "quota_rule": str(quota_rule or ""),
         }
 
-        if status != 429:
+        if forwarded or event["total_tokens"] or cost:
             self._ensure_counter_window()
             key = (provider, canonical_model)
+            request_increment = 1 if forwarded else 0
             with self._counter_lock:
                 if day == self._current_day:
                     self._day_counts.setdefault(key, _BucketCounter()).add(
-                        1, event["total_tokens"], cost
+                        request_increment, event["total_tokens"], cost
                     )
                 if month == self._current_month:
                     self._month_counts.setdefault(
                         key, _BucketCounter()
-                    ).add(1, event["total_tokens"], cost)
+                    ).add(request_increment, event["total_tokens"], cost)
 
         if self.enabled and not self._closed:
             try:

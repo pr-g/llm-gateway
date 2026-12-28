@@ -1057,6 +1057,84 @@ class UsageStatsUnitTests(unittest.TestCase):
             )
             self.assertEqual(breakdown["totals"], [170])
 
+    def test_quota_requests_only_count_forwarded_traffic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "usage.db"
+            pricing = gw_stats.PricingTable({"models": {}})
+            _, rules = gw_stats.parse_quota_rules(
+                {
+                    "rules": [
+                        {
+                            "id": "req-block",
+                            "scope": "global",
+                            "target": "*",
+                            "action": "block",
+                            "daily": {"requests": 2},
+                        }
+                    ]
+                }
+            )
+            store = gw_stats.StatsStore(
+                db_path,
+                pricing=pricing,
+                quota_rules=rules,
+                enabled=True,
+            )
+            self.addCleanup(store.close)
+
+            def record(
+                status: int, forwarded: bool, tokens: int = 0
+            ) -> None:
+                store.record(
+                    provider="deepseek",
+                    canonical_model="deepseek/deepseek-chat",
+                    upstream_model="deepseek-chat",
+                    route="/v1/responses",
+                    client="codex",
+                    status=status,
+                    forwarded=forwarded,
+                    duration_ms=10,
+                    metrics=gw_stats.UsageMetrics(
+                        input_tokens=tokens,
+                        total_tokens=tokens,
+                        has_usage=bool(tokens),
+                    ),
+                )
+
+            record(400, False)
+            record(400, False)
+            evaluation = store.evaluate_quota(
+                "deepseek", "deepseek/deepseek-chat", "deepseek-chat"
+            )
+            self.assertFalse(evaluation.blocked)
+            self.assertEqual(evaluation.status, "ok")
+
+            record(502, True, tokens=40)
+            record(200, True, tokens=60)
+            evaluation = store.evaluate_quota(
+                "deepseek", "deepseek/deepseek-chat", "deepseek-chat"
+            )
+            self.assertTrue(evaluation.blocked)
+            quotas = store.query_quotas()
+            self.assertEqual(quotas["month_usage"]["requests"], 2)
+            self.assertEqual(quotas["month_usage"]["tokens"], 100)
+
+            store.flush()
+            reloaded = gw_stats.StatsStore(
+                db_path,
+                pricing=pricing,
+                quota_rules=rules,
+                enabled=True,
+            )
+            self.addCleanup(reloaded.close)
+            evaluation = reloaded.evaluate_quota(
+                "deepseek", "deepseek/deepseek-chat", "deepseek-chat"
+            )
+            self.assertTrue(evaluation.blocked)
+            quotas = reloaded.query_quotas()
+            self.assertEqual(quotas["month_usage"]["requests"], 2)
+            self.assertEqual(quotas["month_usage"]["tokens"], 100)
+
     def test_hourly_timeseries_buckets_and_metrics(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = gw_stats.StatsStore(
@@ -3063,6 +3141,49 @@ class UsageStatsUnitTests(unittest.TestCase):
             self.assertEqual(len(recent["events"]), 1)
             self.assertEqual(recent["events"][0]["request_id"], "")
             self.assertEqual(recent["events"][0]["total_tokens"], 123)
+
+    def test_forwarded_schema_migration_preserves_legacy_quota_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "usage.db"
+            legacy_schema = gw_stats.StatsStore.SCHEMA_SQL.replace(
+                "        forwarded INTEGER NOT NULL DEFAULT 0,\n", ""
+            )
+            self.assertNotIn("forwarded", legacy_schema)
+            day, month = gw_stats.local_day_month()
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(legacy_schema)
+                for status in (200, 429):
+                    conn.execute(
+                        """
+                        INSERT INTO usage_events
+                            (ts, day, month, provider, model, upstream_model,
+                             route, client, status, ok, total_tokens)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            time.time(),
+                            day,
+                            month,
+                            "primary",
+                            "primary/model-a",
+                            "model-a",
+                            "/v1/responses",
+                            "codex",
+                            status,
+                            1 if status == 200 else 0,
+                            123 if status == 200 else 0,
+                        ),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            store = gw_stats.StatsStore(db_path, enabled=True)
+            self.addCleanup(store.close)
+            quotas = store.query_quotas()
+            self.assertEqual(quotas["month_usage"]["requests"], 1)
+            self.assertEqual(quotas["month_usage"]["tokens"], 123)
 
     def test_request_record_schema_migration_adds_upstream_response(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -7282,6 +7403,39 @@ class QuotaEnforcementTests(unittest.TestCase):
         by_id = {rule["id"]: rule for rule in quotas["rules"]}
         self.assertEqual(by_id["ds-req-block"]["status"], "blocked")
         self.assertEqual(by_id["ds-token-warn"]["status"], "exceeded")
+
+    def test_local_rejections_do_not_consume_request_quota(self):
+        for _ in range(3):
+            status, _, body = self.gateway.post(
+                "/v1/responses",
+                {
+                    "model": "deepseek/deepseek-chat",
+                    "input": "hi",
+                    "store": True,
+                },
+            )
+            self.assertEqual(status, 400, body)
+            self.assertIn("unsupported_feature", body.decode("utf-8"))
+
+        _, _, body = self.gateway.get("/api/stats/quotas")
+        quotas = json.loads(body)
+        by_id = {rule["id"]: rule for rule in quotas["rules"]}
+        daily = by_id["ds-req-block"]["daily"]
+        self.assertEqual(daily[0]["metric"], "requests")
+        self.assertEqual(daily[0]["used"], 0)
+        self.assertEqual(daily[0]["status"], "ok")
+
+        status, _, body = self.gateway.post(
+            "/v1/responses",
+            {"model": "deepseek/deepseek-chat", "input": "ok"},
+        )
+        self.assertEqual(status, 200, body)
+        _, _, body = self.gateway.get("/api/stats/quotas")
+        quotas = json.loads(body)
+        by_id = {rule["id"]: rule for rule in quotas["rules"]}
+        daily = by_id["ds-req-block"]["daily"]
+        self.assertEqual(daily[0]["used"], 1)
+        self.assertEqual(daily[0]["status"], "ok")
 
 
 class AccessControlTests(unittest.TestCase):

@@ -39,6 +39,7 @@ class _ProxyResult:
     upstream_request_body: str = ""
     upstream_response_body: str = ""
     response_body: str = ""
+    forwarded: bool = False
 
 
 class _PayloadBuffer:
@@ -174,8 +175,10 @@ class ProxyMixin:
         tap: UsageTap | None = None
         buffer = self._new_payload_buffer()
         response_started = False
+        forwarded = False
         try:
             conn.request("POST", path, body=body, headers=headers)
+            forwarded = True
             response = conn.getresponse()
             status = response.status
             content_type = response.getheader("Content-Type", "")
@@ -244,6 +247,7 @@ class ProxyMixin:
                     response_body=(
                         buffer.text() if buffer is not None else ""
                     ),
+                    forwarded=forwarded,
                 )
             self.send_response(status)
             for key, value in response.getheaders():
@@ -295,9 +299,12 @@ class ProxyMixin:
                 error_type,
                 metrics,
                 response_body=buffer.text() if buffer is not None else "",
+                forwarded=forwarded,
             )
         except (BrokenPipeError, ConnectionResetError):
-            return _ProxyResult(499, "client_disconnect", UsageMetrics())
+            return _ProxyResult(
+                499, "client_disconnect", UsageMetrics(), forwarded=forwarded
+            )
         except Exception as exc:
             try:
                 conn.close()
@@ -320,6 +327,7 @@ class ProxyMixin:
                 "upstream_error",
                 UsageMetrics(),
                 response_body=str(exc),
+                forwarded=forwarded,
             )
 
     def _proxy_responses_via_chat_completions(
@@ -383,8 +391,10 @@ class ProxyMixin:
         else:
             conn = http.client.HTTPConnection(host, port, timeout=300)
         response_started = False
+        forwarded = False
         try:
             conn.request("POST", path, body=body, headers=headers)
+            forwarded = True
             response = conn.getresponse()
             status = response.status
             if status != 200:
@@ -408,6 +418,7 @@ class ProxyMixin:
                     UsageMetrics(),
                     upstream_request_body=upstream_text,
                     response_body=raw.decode("utf-8", errors="replace"),
+                    forwarded=forwarded,
                 )
 
             if chat_payload["stream"]:
@@ -467,6 +478,7 @@ class ProxyMixin:
                         else ""
                     ),
                     response_body=buffer.text() if buffer is not None else "",
+                    forwarded=forwarded,
                 )
 
             raw = response.read()
@@ -496,6 +508,7 @@ class ProxyMixin:
                     upstream_request_body=upstream_text,
                     upstream_response_body=upstream_raw_text,
                     response_body="invalid JSON from upstream chat endpoint",
+                    forwarded=forwarded,
                 )
 
             responses_json = chat_completions_to_responses_json(
@@ -527,6 +540,7 @@ class ProxyMixin:
                 upstream_request_body=upstream_text,
                 upstream_response_body=upstream_raw_text,
                 response_body=body_bytes.decode("utf-8", errors="replace"),
+                forwarded=forwarded,
             )
         except Exception as exc:
             try:
@@ -551,6 +565,7 @@ class ProxyMixin:
                 UsageMetrics(),
                 upstream_request_body=upstream_text,
                 response_body=str(exc),
+                forwarded=forwarded,
             )
 
     def _proxy_responses_to_anthropic_messages(
@@ -616,8 +631,10 @@ class ProxyMixin:
         else:
             conn = http.client.HTTPConnection(host, port, timeout=300)
         response_started = False
+        forwarded = False
         try:
             conn.request("POST", path, body=body, headers=headers)
+            forwarded = True
             response = conn.getresponse()
             status = response.status
             if status != 200:
@@ -641,6 +658,7 @@ class ProxyMixin:
                     UsageMetrics(),
                     upstream_request_body=upstream_text,
                     response_body=raw.decode("utf-8", errors="replace"),
+                    forwarded=forwarded,
                 )
 
             if messages_payload["stream"]:
@@ -700,6 +718,7 @@ class ProxyMixin:
                         else ""
                     ),
                     response_body=buffer.text() if buffer is not None else "",
+                    forwarded=forwarded,
                 )
 
             raw = response.read()
@@ -729,6 +748,7 @@ class ProxyMixin:
                     upstream_request_body=upstream_text,
                     upstream_response_body=upstream_raw_text,
                     response_body="invalid JSON from upstream messages endpoint",
+                    forwarded=forwarded,
                 )
 
             responses_json = anthropic_messages_to_responses_json(
@@ -760,6 +780,7 @@ class ProxyMixin:
                 upstream_request_body=upstream_text,
                 upstream_response_body=upstream_raw_text,
                 response_body=body_bytes.decode("utf-8", errors="replace"),
+                forwarded=forwarded,
             )
         except Exception as exc:
             try:
@@ -784,6 +805,7 @@ class ProxyMixin:
                 UsageMetrics(),
                 upstream_request_body=upstream_text,
                 response_body=str(exc),
+                forwarded=forwarded,
             )
 
     def _quota_headers(
@@ -878,6 +900,7 @@ class ProxyMixin:
             route=route,
             client=client,
             status=429,
+            forwarded=False,
             duration_ms=int((time.time() - started) * 1000),
             error_type="quota_exceeded",
             quota_status="blocked",
@@ -907,6 +930,7 @@ class ProxyMixin:
         upstream_request_body: str = "",
         upstream_response_body: str = "",
         response_body: str = "",
+        forwarded: bool = False,
     ) -> None:
         quota_status = quota.status if quota is not None else "ok"
         quota_rule = quota.primary_rule_id() if quota is not None else ""
@@ -918,6 +942,7 @@ class ProxyMixin:
             route=route,
             client=client,
             status=status,
+            forwarded=forwarded,
             duration_ms=duration_ms,
             metrics=metrics,
             upstream_protocol=decision.upstream_protocol,
@@ -1152,4 +1177,5 @@ class ProxyMixin:
             upstream_request_body=result.upstream_request_body,
             upstream_response_body=result.upstream_response_body,
             response_body=result.response_body,
+            forwarded=result.forwarded,
         )
