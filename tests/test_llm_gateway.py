@@ -1057,6 +1057,180 @@ class UsageStatsUnitTests(unittest.TestCase):
             )
             self.assertEqual(breakdown["totals"], [170])
 
+    def test_upstream_errors_split_by_provider_and_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = gw_stats.StatsStore(
+                Path(tmp) / "usage.db",
+                pricing=gw_stats.PricingTable({"models": {}}),
+                enabled=True,
+            )
+            self.addCleanup(store.close)
+            now = time.time()
+
+            def record(
+                provider: str,
+                model: str,
+                status: int,
+                error_type: str = "",
+                outcome: str = "",
+                forwarded: bool = True,
+            ) -> None:
+                store.record(
+                    provider=provider,
+                    canonical_model=model,
+                    upstream_model=model,
+                    route="/v1/responses",
+                    client="codex",
+                    status=status,
+                    duration_ms=100,
+                    forwarded=forwarded,
+                    outcome=outcome,
+                    error_type=error_type,
+                    metrics=gw_stats.UsageMetrics(),
+                    ts=now,
+                )
+
+            record("p1", "m1", 200)
+            record(
+                "p1",
+                "m1",
+                200,
+                error_type="upstream_stream_failed",
+                outcome="failed",
+            )
+            record(
+                "p1", "m1", 502, error_type="upstream_error", forwarded=False
+            )
+            record(
+                "p1", "m1", 429, error_type="quota_exceeded", forwarded=False
+            )
+            record(
+                "p1",
+                "m1",
+                400,
+                error_type="invalid_request_error",
+                forwarded=False,
+            )
+            record("p1", "m1", 499, error_type="client_disconnect")
+            record("p2", "m2", 200)
+            record("p2", "m2", 503, error_type="http_503")
+            record("p3", "m3", 200)
+            store.flush()
+
+            data = store.query_upstream_errors("today", "day")
+            self.assertEqual(data["total_attempted"], 7)
+            self.assertEqual(data["total_errors"], 3)
+            self.assertEqual(data["error_rate"], 42.86)
+            rows = {
+                (row["provider"], row["model"]): row
+                for row in data["rows"]
+            }
+            self.assertEqual(len(rows), 3)
+            m1 = rows[("p1", "m1")]
+            self.assertEqual(m1["attempted"], 4)
+            self.assertEqual(m1["errors"], 2)
+            self.assertEqual(m1["error_rate"], 50.0)
+            self.assertEqual(m1["categories"]["disconnect"], 1)
+            self.assertEqual(m1["categories"]["stream_failed"], 1)
+            self.assertEqual(m1["categories"]["http_5xx"], 0)
+            self.assertEqual(len(m1["rates"]), len(data["buckets"]))
+            self.assertEqual(rows[("p2", "m2")]["categories"]["http_5xx"], 1)
+            self.assertEqual(rows[("p3", "m3")]["errors"], 0)
+
+            filtered = store.query_upstream_errors(
+                "today", "day", provider="p1"
+            )
+            self.assertEqual(len(filtered["rows"]), 1)
+            self.assertEqual(filtered["total_errors"], 2)
+            self.assertEqual(filtered["total_attempted"], 4)
+
+            fine = store.query_upstream_errors("today", "10m")
+            self.assertEqual(fine["granularity"], "10m")
+            self.assertEqual(len(fine["buckets"]), 144)
+            self.assertTrue(fine["buckets"][0].endswith(" 00:00"))
+            self.assertTrue(fine["buckets"][-1].endswith(" 23:50"))
+            self.assertEqual(fine["total_errors"], 3)
+            self.assertEqual(fine["total_attempted"], 7)
+
+            half_hour = store.query_upstream_errors("today", "30m")
+            self.assertEqual(half_hour["granularity"], "30m")
+            self.assertEqual(len(half_hour["buckets"]), 48)
+            self.assertTrue(half_hour["buckets"][0].endswith(" 00:00"))
+            self.assertTrue(half_hour["buckets"][-1].endswith(" 23:30"))
+            self.assertEqual(half_hour["total_errors"], 3)
+
+    def test_upstream_auto_timeline_keeps_preset_widths_stable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = gw_stats.StatsStore(Path(tmp) / "usage.db")
+            self.addCleanup(store.close)
+            morning = datetime.datetime(2026, 7, 1, 9, 23).timestamp()
+            with mock.patch("time.time", return_value=morning):
+                for key, gran, minutes, count, last in (
+                    ("today", "10m", 10, 144, "2026-07-01 23:50"),
+                    ("7d", "hour", 60, 168, "2026-07-01 23:00"),
+                    ("30d", "4h", 240, 180, "2026-07-01 20:00"),
+                    ("90d", "12h", 720, 180, "2026-07-01 12:00"),
+                    ("180d", "day", 1440, 180, "2026-07-01"),
+                ):
+                    with self.subTest(range=key):
+                        data = store.query_upstream_errors(key, "auto")
+                        self.assertEqual(len(data["buckets"]), count)
+                        self.assertEqual(data["granularity"], gran)
+                        self.assertEqual(data.get("bucket_minutes"), minutes)
+                        self.assertEqual(data["buckets"][-1], last)
+                        self.assertEqual(data["as_of"], "2026-07-01 09:23")
+
+                custom = store.query_upstream_errors(
+                    granularity="auto",
+                    start_date="2026-06-01",
+                    end_date="2026-07-01",
+                )
+                self.assertEqual(custom["granularity"], "4h")
+                self.assertEqual(len(custom["buckets"]), 186)
+                self.assertEqual(custom["buckets"][0], "2026-06-01 00:00")
+
+                limited = gw_stats.StatsStore(
+                    Path(tmp) / "limited.db", retention_days=30, enabled=False
+                )
+                clipped = limited.query_upstream_errors("180d", "auto")
+                self.assertEqual(clipped["granularity"], "4h")
+                self.assertEqual(len(clipped["buckets"]), 180)
+
+    def test_upstream_auto_buckets_group_requests_by_local_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = gw_stats.StatsStore(Path(tmp) / "usage.db")
+            self.addCleanup(store.close)
+            yesterday = datetime.date.today() - datetime.timedelta(days=1)
+            for clock, status in (
+                ("03:59", 200),
+                ("04:00", 503),
+                ("11:59", 503),
+                ("12:00", 200),
+            ):
+                event = datetime.datetime.fromisoformat(f"{yesterday} {clock}")
+                store.record(
+                    provider="primary",
+                    canonical_model="primary/model-a",
+                    upstream_model="model-a",
+                    route="/v1/responses",
+                    client="codex",
+                    status=status,
+                    error_type="http_503" if status == 503 else "",
+                    duration_ms=100,
+                    metrics=gw_stats.UsageMetrics(),
+                    ts=event.timestamp(),
+                )
+            store.flush()
+
+            short = store.query_upstream_errors("30d", "auto")["rows"][0]
+            self.assertEqual(short["attempts"][-12:-6], [1, 1, 1, 1, 0, 0])
+            self.assertEqual(short["counts"][-12:-6], [0, 1, 1, 0, 0, 0])
+            long = store.query_upstream_errors("90d", "auto")["rows"][0]
+            self.assertEqual(long["attempts"][-4:-2], [3, 1])
+            self.assertEqual(long["counts"][-4:-2], [2, 0])
+            self.assertEqual(long["rates"][-4:-2], [66.67, 0.0])
+            self.assertEqual(long["bucket_categories"][-4]["http_5xx"], 2)
+
     def test_quota_requests_only_count_forwarded_traffic(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "usage.db"
@@ -8356,6 +8530,77 @@ class PricingSyncTests(unittest.TestCase):
             self.assertEqual(legacy.input_per_m, 9.0)
             self.assertEqual(legacy.currency, "CNY")
             self.assertEqual(legacy.source["type"], "local")
+
+    def test_remote_prefer_local_uses_local_pricing_for_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            config = self._config(
+                root,
+                [self._provider("deepseek")],
+                pricing={
+                    "remote": {"prefer_local": ["deepseek"]},
+                    "adapters": {
+                        "deepseek": {
+                            "type": "deepseek_weekday_peak",
+                        }
+                    },
+                    "models": {
+                        "deepseek/deepseek-flash": {
+                            "input": 1.0,
+                            "output": 4.0,
+                            "cache_read": 0.02,
+                        }
+                    },
+                },
+            )
+            syncer = self._syncer_with_deepseek_shard(
+                config, self._deepseek_shard(0.15)
+            )
+            table = gw_pricing.PricingTable(
+                config.pricing_config, syncer.pricing_entries()
+            )
+            price = table.lookup(
+                "deepseek",
+                "deepseek/deepseek-flash",
+                "deepseek-flash",
+            )
+            assert price is not None
+            self.assertEqual(price.input_per_m, 1.0)
+            self.assertEqual(price.output_per_m, 4.0)
+            self.assertEqual(price.currency, "CNY")
+            self.assertEqual(price.source["type"], "local")
+            self.assertTrue(price.rate.apply_adapter)
+
+            metrics = gw_stats.UsageMetrics(
+                input_tokens=1_000_000,
+                cache_read_tokens=1_000_000,
+                total_tokens=1_000_000,
+            )
+
+            def cost_at(*args: int) -> float:
+                moment = datetime.datetime(
+                    *args, tzinfo=datetime.timezone.utc
+                )
+                return table.calculate(
+                    "deepseek",
+                    "deepseek/deepseek-flash",
+                    "deepseek-flash",
+                    metrics,
+                    ts=moment.timestamp(),
+                )[0]
+
+            self.assertAlmostEqual(cost_at(2026, 12, 21, 2, 0), 0.04)
+            self.assertAlmostEqual(cost_at(2026, 12, 21, 5, 0), 0.02)
+            self.assertAlmostEqual(cost_at(2026, 10, 1, 2, 0), 0.02)
+
+            missing = table.lookup(
+                "deepseek",
+                "deepseek/deepseek-v4.1-flash",
+                "deepseek-v4.1-flash",
+            )
+            assert missing is not None
+            self.assertEqual(missing.currency, "USD")
+            self.assertEqual(missing.source["type"], "models_dev")
 
     def test_litellm_hours_boundaries_and_off_peak_rules(self) -> None:
         self.assertEqual(

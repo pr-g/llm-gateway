@@ -1237,6 +1237,23 @@ class PricingTable:
                     continue
         self.exchange_rates[self.currency] = 1.0
 
+        self.prefer_local_all = False
+        self.prefer_local_providers: set[str] = set()
+        raw_remote = cfg.get("remote")
+        if isinstance(raw_remote, dict):
+            prefer_local = raw_remote.get("prefer_local")
+            if prefer_local is True:
+                self.prefer_local_all = True
+            elif isinstance(prefer_local, str):
+                value = prefer_local.strip().lower()
+                if value:
+                    self.prefer_local_providers.add(value)
+            elif isinstance(prefer_local, (list, tuple, set)):
+                for item in prefer_local:
+                    value = str(item or "").strip().lower()
+                    if value:
+                        self.prefer_local_providers.add(value)
+
         self.default_adapter = PricingAdapter()
         self.adapters: dict[str, PricingAdapter] = {}
         self._warned_currencies: set[str] = set()
@@ -1446,6 +1463,38 @@ class PricingTable:
             and canonical_model.startswith(f"{provider}/")
         ):
             bare_model = canonical_model.split("/", 1)[1]
+        prefer_local = self._prefers_local(provider)
+        local_price = (
+            self._lookup_local(provider, canonical_model, bare_model)
+            if prefer_local
+            else None
+        )
+        if local_price is not None:
+            return local_price
+        remote_price = self._lookup_remote(
+            provider, canonical_model, bare_model
+        )
+        if remote_price is not None:
+            return remote_price
+        if prefer_local:
+            return None
+        return self._lookup_local(provider, canonical_model, bare_model)
+
+    def _prefers_local(self, provider: str) -> bool:
+        if self.prefer_local_all:
+            return True
+        providers = self.prefer_local_providers
+        if "*" in providers:
+            return True
+        key = provider.strip().lower()
+        return bool(key) and key in providers
+
+    def _lookup_remote(
+        self,
+        provider: str,
+        canonical_model: str,
+        bare_model: str,
+    ) -> ResolvedPrice | None:
         remote_keys: list[str] = []
         for value in (bare_model, canonical_model):
             for key in model_lookup_keys(value):
@@ -1453,15 +1502,24 @@ class PricingTable:
                 if lowered not in remote_keys:
                     remote_keys.append(lowered)
         remote_prices = self.remote_models.get(provider.lower())
-        if remote_prices:
-            for key in remote_keys:
-                remote_rate = remote_prices.get(key)
-                if remote_rate is not None:
-                    return ResolvedPrice(
-                        rate=remote_rate,
-                        adapter=PricingAdapter(),
-                        source=dict(remote_rate.source),
-                    )
+        if not remote_prices:
+            return None
+        for key in remote_keys:
+            remote_rate = remote_prices.get(key)
+            if remote_rate is not None:
+                return ResolvedPrice(
+                    rate=remote_rate,
+                    adapter=PricingAdapter(),
+                    source=dict(remote_rate.source),
+                )
+        return None
+
+    def _lookup_local(
+        self,
+        provider: str,
+        canonical_model: str,
+        bare_model: str,
+    ) -> ResolvedPrice | None:
         scoped_model = (
             f"{provider}/{bare_model}"
             if provider and bare_model

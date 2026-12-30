@@ -79,8 +79,8 @@ llm-gateway-service         服务控制与运维命令
 - **用量与费用统计**：记录 Provider、模型、路由、客户端、用户标签、Request ID、思考档位、状态码、
   耗时、TTFT、协议结果、Token 构成与估算费用；默认把每条请求的输入、转换后上游请求和响应正文
   zlib 压缩保存在本地 SQLite，支持定期清理与条数上限。
-- **本地看板与管理页**：用量 KPI、配额进度、趋势、模型占比、每日明细、最近调用、模型
-  目录、Provider 状态与 API Key 自助申请、历史和撤销。
+- **本地看板与管理页**：用量 KPI、配额进度、趋势、模型占比、每日明细、上游异常时间线、
+  最近调用、模型目录、Provider 状态与 API Key 自助申请、历史和撤销。
 - **配额控制**：支持全局、Provider、模型维度的日/月限额，可按 Tokens、请求数或费用
   设置 `warn` 或 `block`。
 - **180 天滚动保留**：SQLite WAL 存储并自动清理，日志轮转，无第三方依赖。
@@ -313,7 +313,9 @@ Profile 本身可配置：内置 `generic` 与 `deepseek` 预设可直接按名�
   `tiers` 与 `currency`。
 - `adapters`：Provider 级计费策略；示例中 DeepSeek 使用 `deepseek_weekday_peak`。
 - 查找优先级依次为 `models.dev` Provider 资费、LiteLLM 单模型资费、本地
-  Provider/模型、Provider 通配、裸模型名与全局兜底。
+  Provider/模型、Provider 通配、裸模型名与全局兜底。将 Provider 列入
+  `remote.prefer_local` 后，该 Provider 的本地单价优先于远程资费（本地未配置的模型
+  仍会回退到远程），例如官方按人民币定价的 DeepSeek。
 
 主流 Provider 默认自动同步远程资费，优先使用 `models.dev`，仅在其缺少某个模型时回退到
 LiteLLM；保留原始币种，不做汇率换算。远程规则（峰谷、阶梯、倍率）直接作用于对应模型，
@@ -327,6 +329,7 @@ LiteLLM；保留原始币种，不做汇率换算。远程规则（峰谷、阶�
         "enabled": true,
         "litellm_fallback": true,
         "litellm_max_models": 8,
+        "prefer_local": ["deepseek"],
         "cache_path": "~/.local/state/llm-gateway/pricing-cache.json",
         "providers": {"custom-deepseek": "deepseek"}
       }
@@ -337,6 +340,9 @@ LiteLLM；保留原始币种，不做汇率换算。远程规则（峰谷、阶�
 
 - `models.dev` 先拉取 `index.json`，仅在 Provider `hash` 变化时按需拉取其分片，并支持
   `ETag` / `Last-Modified` 条件请求，失败时沿用上次成功缓存与本地配置。
+- `prefer_local` 可填 Provider ID 列表（或 `true` 表示全部 Provider）。命中的 Provider
+  优先使用 `stats.pricing.models` 中的本地单价与 Adapter，避免官方人民币价目被美元
+  远程资费按汇率换算后产生偏差。
 - LiteLLM 自动刷新按 Provider 限制每轮最多查询 `litellm_max_models` 个缺失模型；手工
   刷新不设上限。404 结果缓存 24 小时，网络或服务错误缓存 30 分钟。
 - `providers` 可将自定义 Provider ID 显式映射到 `models.dev` Provider ID；内置映射覆盖
@@ -416,12 +422,16 @@ DeepSeek 官方账单核对时请使用 `provider=deepseek` 筛选。
 
 打开 `http://127.0.0.1:8787/dashboard`，或执行 `llm-gateway-service ui`。看板包含 KPI
 环比、月度配额概览、月末预测、Tokens/费用趋势、耗时/TTFT/成功率/缓存命中趋势、每日明细、
-模型占比和分页最近调用；统计区每 60 秒自动刷新，最近调用只在展开、翻页、筛选或手动刷新时
+模型占比、上游异常和分页最近调用；统计区每 60 秒自动刷新，最近调用只在展开、翻页、筛选或手动刷新时
 更新，并支持浅色/深色主题。最近调用展开后至少显示 10 条，会显示思考档位；总 Token
 达到 20 万 / 40 万 / 60 万时分别以偏高（黄）/ 高（橙）/ 严重（红）标记，
 点击任意一行可查看该次请求的元数据，正文默认展示“客户端请求 + 返回客户端响应”，并可切换到
 “上游转换”查看转换后的上游请求和上游原始响应（JSON 自动格式化、支持复制，并提示截断或
 已清理状态）。
+
+“上游异常”表按 Provider 与模型汇总发往上游的请求，并用状态时间线展示正常、降级、异常与
+无统计时段，同时给出可用率和异常数；本地配额拒绝、参数错误与客户端断开不计入异常。时间线
+粒度随所选日期范围自动调整，可按异常数或异常率排序。
 
 管理页：
 
@@ -437,6 +447,7 @@ DeepSeek 官方账单核对时请使用 `provider=deepseek` 筛选。
 | --- | --- |
 | `GET /api/stats/summary` | `range` 或 `from`/`to`；`provider`、`model`、`token_label` |
 | `GET /api/stats/timeseries` | `granularity`、`metric`、`group_by`、筛选条件 |
+| `GET /api/stats/upstream-errors` | `range` 或 `from`/`to`；筛选条件；看板用 `granularity=auto` 按实际日期范围选择接近 180 格的时间粒度，省略时按天统计 |
 | `GET /api/stats/models` | `range` 或 `from`/`to`；筛选条件 |
 | `GET /api/stats/daily` | `range` 或 `from`/`to`；筛选条件 |
 | `GET /api/stats/recent` | `limit`、`offset`、日期、`result`、`request_id` |

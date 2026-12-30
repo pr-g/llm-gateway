@@ -78,7 +78,10 @@
       "remote": {
         "enabled": true,
         "litellm_fallback": true,
-        "litellm_max_models": 8
+        "litellm_max_models": 8,
+        "prefer_local": [
+          "deepseek"
+        ]
       },
       "adapters": {
         "deepseek": {

@@ -204,6 +204,52 @@
     </div>
   </div>
 
+  <div class="card" id="upstreamCard" style="margin-top:14px">
+    <div class="section-title" style="margin-top:0">
+      <h2 data-i18n="upstream.title">上游异常（按 Provider · 模型）</h2>
+      <div class="chart-tools">
+        <span class="meta" id="upstreamMeta"></span>
+        <div class="seg" id="upstreamSortSeg">
+          <button data-upstream-sort="errors" class="active" type="button" data-i18n="upstream.sortErrors">按异常数</button>
+          <button data-upstream-sort="rate" type="button" data-i18n="upstream.sortRate">按异常率</button>
+        </div>
+      </div>
+    </div>
+    <div class="up-info">
+      <span class="meta upstream-note" data-i18n="upstream.note">只统计发往上游的请求；本地配额拒绝、参数错误与客户端断开不计入异常。</span>
+      <div class="up-legend">
+        <span><i class="up-dot up-dot-ok"></i><span data-i18n="upstream.normal">正常</span></span>
+        <span><i class="up-dot up-dot-warn"></i><span data-i18n="upstream.degraded">降级</span></span>
+        <span><i class="up-dot up-dot-error"></i><span data-i18n="upstream.error">异常</span></span>
+        <span><i class="up-dot up-dot-unknown"></i><span data-i18n="upstream.unknown">未知</span></span>
+      </div>
+    </div>
+    <div class="table-scroll table-scroll-upstream" tabindex="0">
+      <table>
+        <thead>
+          <tr>
+            <th data-i18n="upstream.colPair">Provider / 模型</th>
+            <th>
+              <span data-i18n="upstream.trend">状态时间线</span>
+              <span class="up-interval" id="upstreamInterval"></span>
+            </th>
+            <th class="num" data-i18n="upstream.rate">可用率</th>
+            <th class="num" data-i18n="upstream.counts">异常 / 上游请求</th>
+          </tr>
+          <tr class="up-axis-row">
+            <th></th>
+            <th><div class="up-axis" id="upstreamAxis"></div></th>
+            <th></th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="upstreamTbody">
+          <tr><td colspan="4" class="empty" data-i18n="loading">加载中…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
   <div class="card" id="dailyCard" style="margin-top:14px">
     <div class="section-title" style="margin-top:0">
       <h2 data-i18n="daily.title">每日使用明细</h2>
@@ -250,7 +296,6 @@
     <div class="card">
       <div class="section-title" style="margin-top:0">
         <h2 data-i18n="models.title">模型汇总</h2>
-        <span class="meta" data-i18n="models.clickToFilter">点击行可筛选</span>
       </div>
       <div class="table-scroll">
         <table id="modelTable">

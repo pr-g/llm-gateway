@@ -31,6 +31,11 @@ def query_stats_api(
         )
     if route == "/api/stats/models":
         return stats.query_models(**common_filters)
+    if route == "/api/stats/upstream-errors":
+        return stats.query_upstream_errors(
+            granularity=query("granularity", "day"),
+            **common_filters,
+        )
     if route == "/api/stats/daily":
         return stats.query_daily(**common_filters)
     if route == "/api/stats/recent":

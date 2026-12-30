@@ -88,8 +88,8 @@ quota evaluation, and analytics live under `stats/`.
   and estimated cost. By default, each call's input, translated upstream request, and
   response body are zlib-compressed in local SQLite with retention and row caps.
 - **Local dashboard and admin pages**: usage KPIs, quota progress, trends, model share,
-  daily details, recent calls, model catalog, provider status, and API key self-service,
-  history, and revocation.
+  daily details, upstream error timelines, recent calls, model catalog, provider status,
+  and API key self-service, history, and revocation.
 - **Quotas**: daily/monthly limits by global, provider, or model scope using tokens,
   requests, or cost, with `warn` or `block` actions.
 - **180-day retention**: SQLite WAL storage with automatic cleanup, rotating logs, and
@@ -332,6 +332,9 @@ Pricing lives under `stats.pricing`:
   for weekday peak pricing.
 - Lookup prefers `models.dev` provider pricing, then LiteLLM per-model pricing, then local
   exact provider/model, provider wildcards, bare model names, and global fallbacks.
+  Providers listed in `remote.prefer_local` use local prices first (models without a
+  local entry still fall back to remote), which keeps official CNY price lists such as
+  DeepSeek's from being converted from USD.
 
 Mainstream providers sync remote pricing automatically, using `models.dev` first and
 falling back to LiteLLM only when a model is missing there. Prices stay in their original
@@ -347,6 +350,7 @@ under `stats.pricing.remote`:
         "enabled": true,
         "litellm_fallback": true,
         "litellm_max_models": 8,
+        "prefer_local": ["deepseek"],
         "cache_path": "~/.local/state/llm-gateway/pricing-cache.json",
         "providers": {"custom-deepseek": "deepseek"}
       }
@@ -358,6 +362,8 @@ under `stats.pricing.remote`:
 - `models.dev` fetches `index.json` first and requests a provider shard only when its
   `hash` changes, using `ETag` / `Last-Modified` conditionals. Failures retain the last
   successful cache and local configuration.
+- `prefer_local` accepts a provider ID list (or `true` for every provider). Matching
+  providers use local `stats.pricing.models` prices and adapters before remote pricing.
 - Automatic LiteLLM fallback queries at most `litellm_max_models` missing models per
   provider per cycle; manual refresh has no cap. 404 responses are cached for 24 hours and
   network/service errors for 30 minutes.
@@ -449,6 +455,10 @@ write exceeds `max_total_bytes` (oldest first), during periodic maintenance, and
 Open `http://127.0.0.1:8787/dashboard` or run `llm-gateway-service ui`. The dashboard
 includes KPI comparisons, monthly quota overview, month-end forecast, token/cost trends,
 latency/TTFT/success/cache trends, daily details, model share, and paginated recent calls.
+An "Upstream errors" table groups traffic by provider and model and shows a status timeline
+for upstream failures with uptime and error counts; local quota rejections, invalid
+requests, and client disconnects are excluded. Timeline granularity adapts to the selected
+range, and rows can be sorted by error count or error rate.
 Stats refresh every 60 seconds while recent calls update only on expand, pagination, filter,
 or manual refresh, and the dashboard supports light/dark themes. The expanded recent-calls
 table shows at least 10 rows. Recent calls show reasoning effort; click any row to open
@@ -471,6 +481,7 @@ Stats API:
 | --- | --- |
 | `GET /api/stats/summary` | `range` or `from`/`to`; `provider`, `model`, `token_label` |
 | `GET /api/stats/timeseries` | `granularity`, `metric`, `group_by`, filters |
+| `GET /api/stats/upstream-errors` | `range` or `from`/`to`; filters; the dashboard uses `granularity=auto` to target 180 blocks over the effective date range. Defaults to daily if omitted. |
 | `GET /api/stats/models` | `range` or `from`/`to`; filters |
 | `GET /api/stats/daily` | `range` or `from`/`to`; filters |
 | `GET /api/stats/recent` | `limit`, `offset`, date filters, `result`, `request_id` |

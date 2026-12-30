@@ -3,6 +3,7 @@ const state = {
   trendRange: "7d",
   perfRange: "30d",
   perfGranularity: "day",
+  upstreamSort: "errors",
   startDate: "",
   endDate: "",
   retentionDays: 180,
@@ -17,6 +18,7 @@ const state = {
   lastTs: null,
   lastModels: null,
   lastPerf: null,
+  lastUpstream: null,
   lastQuotas: null,
   recentPage: 1,
   recentPageSize: 50,
@@ -507,6 +509,13 @@ function fetchPerformance() {
   }));
 }
 
+function fetchUpstreamErrors() {
+  return getJSON("/api/stats/upstream-errors?" + params({
+    ...rangeQuery(),
+    granularity: "auto",
+  }));
+}
+
 async function loadPerformance() {
   try {
     const perf = await fetchPerformance();
@@ -522,7 +531,7 @@ async function loadAll({ refreshRecent = true } = {}) {
   try {
     const query = rangeQuery();
     const recentOpen = Boolean($("recentCard") && $("recentCard").open);
-    const [summary, quotas, ts, models, daily, storage, recent, perf] = await Promise.all([
+    const [summary, quotas, ts, models, daily, storage, recent, perf, upstream] = await Promise.all([
       getJSON("/api/stats/summary?" + params(query)),
       getJSON("/api/stats/quotas"),
       getJSON("/api/stats/timeseries?" + params({
@@ -536,6 +545,7 @@ async function loadAll({ refreshRecent = true } = {}) {
       getJSON("/api/stats/storage").catch(() => null),
       refreshRecent && recentOpen ? fetchRecent() : Promise.resolve(null),
       fetchPerformance().catch(() => null),
+      fetchUpstreamErrors().catch(() => null),
     ]);
     state.currency = summary.currency || "CNY";
     if (summary.retention_days) {
@@ -562,6 +572,7 @@ async function loadAll({ refreshRecent = true } = {}) {
     state.lastTs = ts;
     state.lastModels = models;
     state.lastPerf = perf;
+    state.lastUpstream = upstream;
     state.lastQuotas = quotas;
     state.lastDaily = daily;
     state.lastStorage = storage;
@@ -572,6 +583,7 @@ async function loadAll({ refreshRecent = true } = {}) {
     renderQuotas(quotas, summary);
     renderTimeseries(ts);
     if (perf) renderPerformance(perf);
+    renderUpstreamErrors(upstream);
     renderDaily(daily);
     renderModels(models, summary, ts);
     renderStorage(storage);
@@ -670,6 +682,7 @@ function renderCachedData() {
   }
   if (state.lastTs) renderTimeseries(state.lastTs);
   if (state.lastPerf) renderPerformance(state.lastPerf);
+  if (state.lastUpstream) renderUpstreamErrors(state.lastUpstream);
   if (state.lastDaily) renderDaily(state.lastDaily);
   if (state.lastModels && state.lastSummary) {
     renderModels(state.lastModels, state.lastSummary, state.lastTs);
@@ -1587,6 +1600,207 @@ function renderPerformance(perf) {
   );
 }
 
+function upstreamIntervalLabel(minutes) {
+  if (minutes === 1440) return t("upstream.blockDay");
+  if (minutes % 60 === 0) return t("upstream.blockHours", { count: minutes / 60 });
+  return t("upstream.blockMinutes", { count: minutes });
+}
+
+function bucketSpanText(bucket, minutes) {
+  if (minutes === 1440) return bucket.slice(5);
+  const [hour, minute] = bucket.slice(11).split(":").map(Number);
+  const end = hour * 60 + minute + minutes;
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${bucket.slice(5)}–${pad(Math.floor(end / 60))}:${pad(end % 60)}`;
+}
+
+function upstreamLatestState(row) {
+  const attempts = row.attempts || [];
+  const counts = row.counts || [];
+  const rates = row.rates || [];
+  for (let i = attempts.length - 1; i >= 0; i -= 1) {
+    if (!attempts[i]) continue;
+    if (!(counts[i] || 0)) return "ok";
+    return Number(rates[i] || 0) >= 25 ? "error" : "warn";
+  }
+  return "unknown";
+}
+
+function fmtUptime(attempted, errors) {
+  if (!attempted) return "-";
+  const uptime = Math.max(0, (attempted - errors) / attempted * 100);
+  if (uptime >= 100) return "100%";
+  return uptime >= 99 ? `${uptime.toFixed(2)}%` : `${uptime.toFixed(1)}%`;
+}
+
+function upstreamTimeline(row, spans, palette) {
+  const [okColor, warnColor, errorColor, unknownColor] = [
+    palette[1],
+    palette[2],
+    palette[7],
+    palette[6],
+  ];
+  const width = 600;
+  const height = 32;
+  const count = spans.length;
+  if (!count) return "";
+  const cell = width / count;
+  const gap = Math.min(2, cell * 0.25);
+  const counts = row.counts || [];
+  const rates = row.rates || [];
+  const attempts = row.attempts || [];
+  const bucketCats = row.bucket_categories || [];
+  const marks = [];
+  for (let i = 0; i < count; i += 1) {
+    const span = spans[i];
+    if (!span) break;
+    const attempted = Number(attempts[i] || 0);
+    const errors = counts[i] || 0;
+    let color = unknownColor;
+    let opacity = 0.35;
+    let tip = `${span}\n${t("upstream.unknownPoint")}`;
+    if (attempted) {
+      const rate = Number(rates[i] || 0);
+      color = errors
+        ? (rate >= 25 ? errorColor : warnColor)
+        : okColor;
+      opacity = errors ? 0.95 : 0.8;
+      tip =
+        `${span}\n` +
+        t("upstream.point", {
+          errors: fmtNum(errors),
+          attempted: fmtNum(attempted),
+          rate: `${rate.toFixed(1)}%`,
+        });
+      if (errors) {
+        const cats = bucketCats[i] || {};
+        tip += `\n${t("upstream.tip", {
+          disconnect: cats.disconnect || 0,
+          stream: cats.stream_failed || 0,
+          http5xx: cats.http_5xx || 0,
+          rateLimited: cats.rate_limited || 0,
+          other: cats.other || 0,
+        })}`;
+      }
+    }
+    marks.push(
+      `<rect x="${(i * cell + gap / 2).toFixed(2)}" y="4" width="${Math.max(1, cell - gap).toFixed(2)}" height="${height - 8}"` +
+      ` rx="${Math.max(0.4, Math.min(3, (cell - gap) * 0.35)).toFixed(1)}" fill="${color}" fill-opacity="${opacity.toFixed(2)}"` +
+      ` data-tip="${esc(tip)}"/>`
+    );
+  }
+  return `<svg class="up-timeline" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" aria-hidden="true">` +
+    `<rect x="0" y="4" width="${width}" height="${height - 8}" rx="4" fill="var(--track)" fill-opacity="0.45"/>` +
+    marks.join("") +
+    `</svg>`;
+}
+
+function upstreamAxisTicks(data) {
+  const buckets = (data && data.buckets) || [];
+  if (!buckets.length) return [];
+  const days = new Set(buckets.map((bucket) => bucket.slice(0, 10))).size;
+  const steps = days === 1 ? 4 : Math.min(4, days - 1);
+  return Array.from({ length: steps + 1 }, (_, index) => {
+    const ratio = index / steps;
+    const bucket = buckets[Math.min(buckets.length - 1, Math.floor(ratio * buckets.length))];
+    const label = days === 1
+      ? (index === steps ? "24:00" : bucket.slice(11))
+      : bucket.slice(5, 10);
+    return {
+      pct: ratio * 100,
+      label,
+      edge: index === 0 ? "start" : index === steps ? "end" : "mid",
+    };
+  });
+}
+
+let upTipEl = null;
+
+function hideUpTooltip() {
+  if (upTipEl) upTipEl.hidden = true;
+}
+
+function showUpTooltip(evt, text) {
+  if (!upTipEl) {
+    upTipEl = document.createElement("div");
+    upTipEl.className = "up-tooltip";
+    upTipEl.hidden = true;
+    document.body.appendChild(upTipEl);
+  }
+  upTipEl.textContent = text;
+  upTipEl.hidden = false;
+  const pad = 12;
+  const rect = upTipEl.getBoundingClientRect();
+  let left = evt.clientX + pad;
+  let top = evt.clientY + pad;
+  if (left + rect.width + 8 > window.innerWidth) {
+    left = evt.clientX - rect.width - pad;
+  }
+  if (top + rect.height + 8 > window.innerHeight) {
+    top = evt.clientY - rect.height - pad;
+  }
+  upTipEl.style.left = `${Math.max(4, left)}px`;
+  upTipEl.style.top = `${Math.max(4, top)}px`;
+}
+
+function renderUpstreamErrors(data) {
+  const colors = chartPalette();
+  const rows = (data && data.rows) || [];
+  const tbody = $("upstreamTbody");
+  if (!tbody) return;
+  const buckets = (data && data.buckets) || [];
+  $("upstreamInterval").textContent = data && data.bucket_minutes
+    ? upstreamIntervalLabel(data.bucket_minutes)
+    : "";
+  const axis = $("upstreamAxis");
+  if (axis) {
+    axis.innerHTML = upstreamAxisTicks(data).map((tick) => (
+      `<span class="up-axis-tick up-axis-${tick.edge}" style="left:${tick.pct.toFixed(2)}%">${esc(tick.label)}</span>`
+    )).join("");
+  }
+  const ranked = rows.filter((row) => row.errors > 0);
+  const dayLabel = data && data.from && data.from === data.to ? data.from : "";
+  $("upstreamMeta").textContent = ranked.length
+    ? t(dayLabel ? "upstream.metaDay" : "upstream.meta", {
+        range: rangeLabel(data),
+        day: dayLabel,
+        pairs: ranked.length,
+        errors: fmtNum(data.total_errors),
+        attempted: fmtNum(data.total_attempted),
+      })
+    : t("upstream.empty");
+  if (!ranked.length) {
+    tbody.innerHTML = `<tr><td colspan="4" class="empty">${esc(t("upstream.empty"))}</td></tr>`;
+    return;
+  }
+  const byRate = state.upstreamSort === "rate";
+  ranked.sort((a, b) => (
+    byRate
+      ? (b.error_rate - a.error_rate) || (b.errors - a.errors)
+      : (b.errors - a.errors) || (b.error_rate - a.error_rate)
+  ));
+  const spans = buckets.map((bucket) =>
+    bucket > data.as_of ? "" : bucketSpanText(bucket, data.bucket_minutes)
+  );
+  tbody.innerHTML = ranked.map((row) => {
+    const latest = upstreamLatestState(row);
+    return `
+      <tr data-provider="${esc(row.provider)}" data-model="${esc(row.model)}">
+        <td>
+          <div class="up-pair">
+            <span class="up-model" title="${esc(row.model)}"><i class="up-status-dot up-status-${latest}"></i>${esc(row.model)}</span>
+            <span class="up-provider">${esc(row.provider)}</span>
+          </div>
+        </td>
+        <td class="up-timeline-cell">
+          ${upstreamTimeline(row, spans, colors)}
+        </td>
+        <td class="num up-rate">${esc(fmtUptime(row.attempted, row.errors))}</td>
+        <td class="num">${fmtNum(row.errors)} / ${fmtNum(row.attempted)}</td>
+      </tr>`;
+  }).join("");
+}
+
 function renderModels(models, summary, ts) {
   const colors = chartPalette();
   const rows = (models.models || []).filter((r) =>
@@ -1632,33 +1846,21 @@ function renderModels(models, summary, ts) {
     tbody.innerHTML = `<tr><td colspan="10" class="empty">${esc(t("noData"))}</td></tr>`;
     return;
   }
-  tbody.innerHTML = rows.map((r) => `
-    <tr class="clickable" data-provider="${esc(r.provider)}" data-model="${esc(r.model)}">
-      <td title="${esc(r.model)}">${esc(r.model)}</td>
-      <td class="num">${fmtNum(r.requests)}</td>
-      <td class="num">${Number(r.success_rate || 0).toFixed(1)}%</td>
-      <td class="num">${fmtNum(r.input_tokens)}</td>
-      <td class="num">${fmtNum(r.output_tokens)}</td>
-      <td class="num">${Number(r.cache_hit_rate || 0).toFixed(1)}%</td>
-      <td class="num">${fmtNum(r.total_tokens)}</td>
-      <td class="num" title="${esc(t("cost.exactTitle", { value: fmtCostExact(r.cost, models.currency) }))}">${esc(fmtCost(r.cost, models.currency))}</td>
-      <td class="num">${fmtMs(r.avg_duration_ms)}</td>
-      <td class="num">${fmtMs(r.avg_ttft_ms)}</td>
-    </tr>`).join("");
-  tbody.querySelectorAll("tr.clickable").forEach((tr) => {
-    tr.addEventListener("click", () => {
-      state.provider = tr.dataset.provider || "";
-      state.model = tr.dataset.model || "";
-      const providerSel = $("providerSel");
-      providerSel.value = state.provider;
-      updateSelectTitle(providerSel);
-      const modelSel = $("modelSel");
-      modelSel.value = state.model;
-      updateSelectTitle(modelSel);
-      state.recentPage = 1;
-      loadAll();
-    });
-  });
+  tbody.innerHTML = rows.map((r) => {
+    return `
+      <tr data-provider="${esc(r.provider)}" data-model="${esc(r.model)}">
+        <td title="${esc(r.model)}">${esc(r.model)}</td>
+        <td class="num">${fmtNum(r.requests)}</td>
+        <td class="num">${Number(r.success_rate || 0).toFixed(1)}%</td>
+        <td class="num">${fmtNum(r.input_tokens)}</td>
+        <td class="num">${fmtNum(r.output_tokens)}</td>
+        <td class="num">${Number(r.cache_hit_rate || 0).toFixed(1)}%</td>
+        <td class="num">${fmtNum(r.total_tokens)}</td>
+        <td class="num" title="${esc(t("cost.exactTitle", { value: fmtCostExact(r.cost, models.currency) }))}">${esc(fmtCost(r.cost, models.currency))}</td>
+        <td class="num">${fmtMs(r.avg_duration_ms)}</td>
+        <td class="num">${fmtMs(r.avg_ttft_ms)}</td>
+      </tr>`;
+  }).join("");
 }
 
 function renderModelPie(items, metric, metricName, currency) {
@@ -2010,6 +2212,27 @@ function bindControls() {
     state.perfGranularity = evt.target.value;
     loadPerformance();
   });
+  $("upstreamSortSeg").addEventListener("click", (evt) => {
+    const btn = evt.target.closest("button[data-upstream-sort]");
+    if (!btn) return;
+    state.upstreamSort = btn.dataset.upstreamSort;
+    $("upstreamSortSeg").querySelectorAll("button").forEach((b) => {
+      b.classList.toggle("active", b === btn);
+    });
+    if (state.lastUpstream) renderUpstreamErrors(state.lastUpstream);
+  });
+  const upstreamTbody = $("upstreamTbody");
+  if (upstreamTbody) {
+    upstreamTbody.addEventListener("mousemove", (evt) => {
+      const rect = evt.target.closest("rect[data-tip]");
+      if (!rect) {
+        hideUpTooltip();
+        return;
+      }
+      showUpTooltip(evt, rect.getAttribute("data-tip") || "");
+    });
+    upstreamTbody.addEventListener("mouseleave", hideUpTooltip);
+  }
   $("providerSel").addEventListener("change", (evt) => {
     state.provider = evt.target.value;
     state.model = "";

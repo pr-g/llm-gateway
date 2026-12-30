@@ -14,6 +14,39 @@ from .payloads import decode_payload
 from .quota import PeriodLimit, _BucketCounter
 
 
+_UPSTREAM_ERROR_SQL = """(
+    error_type IN (
+        'upstream_disconnect', 'upstream_stream_failed',
+        'upstream_error', 'api_error'
+    )
+    OR error_type LIKE 'http_5%'
+    OR (
+        status = 429
+        AND error_type NOT IN (
+            'quota_exceeded', 'client_disconnect', 'invalid_request_error'
+        )
+    )
+)"""
+_UPSTREAM_ATTEMPT_SQL = f"(forwarded = 1 OR {_UPSTREAM_ERROR_SQL})"
+_UPSTREAM_TARGET_BUCKETS = 180
+_BUCKET_MINUTES = {
+    "10m": 10,
+    "15m": 15,
+    "20m": 20,
+    "30m": 30,
+    "45m": 45,
+    "hour": 60,
+    "90m": 90,
+    "2h": 120,
+    "3h": 180,
+    "4h": 240,
+    "6h": 360,
+    "8h": 480,
+    "12h": 720,
+    "day": 1440,
+}
+
+
 class StatsQueryMixin:
     """Analytics queries shared by the statistics store."""
 
@@ -704,6 +737,8 @@ class StatsQueryMixin:
         range_key: str,
         granularity: str,
         resolved: tuple[str, str, str] | None = None,
+        *,
+        full_days: bool = False,
     ) -> list[str]:
         if resolved is None:
             resolved = self._resolve_range(range_key)
@@ -738,26 +773,19 @@ class StatsQueryMixin:
             months.reverse()
             return months
 
-        if granularity == "hour":
-            start_dt = datetime.datetime.combine(
-                datetime.date.fromisoformat(from_day),
-                datetime.time.min,
+        step_minutes = _BUCKET_MINUTES.get(granularity, 1440)
+        if step_minutes < 1440:
+            cursor = datetime.datetime.fromisoformat(from_day)
+            end_dt = datetime.datetime.fromisoformat(to_day).replace(
+                hour=23, minute=59
             )
-            end_date = datetime.date.fromisoformat(to_day)
-            now_dt = datetime.datetime.fromtimestamp(time.time())
-            if end_date >= now_dt.date():
-                end_dt = now_dt.replace(
-                    minute=0, second=0, microsecond=0
-                )
-            else:
-                end_dt = datetime.datetime.combine(
-                    end_date, datetime.time(23, 0)
-                )
+            if not full_days and granularity in ("hour", "6h"):
+                end_dt = min(end_dt, datetime.datetime.fromtimestamp(time.time()))
+            step = datetime.timedelta(minutes=step_minutes)
             buckets: list[str] = []
-            cursor = start_dt
             while cursor <= end_dt:
-                buckets.append(cursor.strftime("%Y-%m-%d %H:00"))
-                cursor += datetime.timedelta(hours=1)
+                buckets.append(cursor.strftime("%Y-%m-%d %H:%M"))
+                cursor += step
             return buckets
 
         start = datetime.date.fromisoformat(from_day)
@@ -1163,6 +1191,210 @@ class StatsQueryMixin:
             "buckets": buckets,
             "series": series,
             "totals": bucket_totals,
+        }
+
+    def query_upstream_errors(
+        self,
+        range_key: str = "30d",
+        granularity: str = "day",
+        provider: str = "",
+        model: str = "",
+        token_label: str = "",
+        start_date: str = "",
+        end_date: str = "",
+    ) -> dict[str, Any]:
+        resolved = self._resolve_range(range_key, start_date, end_date)
+        resolved_key, from_day, to_day = resolved
+        if granularity == "auto":
+            start = datetime.date.fromisoformat(from_day)
+            end = datetime.date.fromisoformat(to_day)
+            span_minutes = ((end - start).days + 1) * 1440
+            gran = min(
+                _BUCKET_MINUTES,
+                key=lambda key: abs(
+                    span_minutes // _BUCKET_MINUTES[key] - _UPSTREAM_TARGET_BUCKETS
+                ),
+            )
+        else:
+            gran = granularity if granularity in _BUCKET_MINUTES else "day"
+        minutes = _BUCKET_MINUTES[gran]
+        buckets = self._build_buckets(
+            range_key, gran, resolved=resolved, full_days=granularity == "auto"
+        )
+        timeline = {
+            "range": resolved_key,
+            "from": from_day,
+            "to": to_day,
+            "granularity": gran,
+            "bucket_minutes": minutes,
+            "as_of": datetime.datetime.fromtimestamp(time.time()).strftime(
+                "%Y-%m-%d %H:%M"
+            ),
+            "buckets": buckets,
+        }
+        if not self.enabled:
+            return {
+                **timeline,
+                "rows": [],
+                "total_attempted": 0,
+                "total_errors": 0,
+                "error_rate": 0.0,
+            }
+        slot_expr = "0"
+        if gran != "day":
+            slot_expr = (
+                "(strftime('%H', ts, 'unixepoch', 'localtime') * 60 + "
+                f"strftime('%M', ts, 'unixepoch', 'localtime')) / {minutes}"
+            )
+        where, params = self._range_clause(
+            range_key, provider, model, token_label, resolved=resolved
+        )
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    provider,
+                    model,
+                    day,
+                    {slot_expr} AS slot,
+                    COUNT(*) AS attempted,
+                    SUM(CASE WHEN {_UPSTREAM_ERROR_SQL} THEN 1 ELSE 0 END) AS errors,
+                    SUM(CASE WHEN error_type IN ('upstream_disconnect', 'upstream_error') THEN 1 ELSE 0 END) AS disconnect,
+                    SUM(CASE WHEN error_type IN ('upstream_stream_failed', 'api_error') THEN 1 ELSE 0 END) AS stream_failed,
+                    SUM(CASE WHEN error_type LIKE 'http_5%' THEN 1 ELSE 0 END) AS http_5xx,
+                    SUM(CASE WHEN status = 429 THEN 1 ELSE 0 END) AS rate_limited,
+                    MAX(CASE WHEN {_UPSTREAM_ERROR_SQL} THEN ts END) AS last_error_ts
+                FROM usage_events
+                WHERE {where} AND {_UPSTREAM_ATTEMPT_SQL}
+                GROUP BY provider, model, day, slot
+                ORDER BY day, slot
+                """,
+                params,
+            ).fetchall()
+        finally:
+            conn.close()
+
+        bucket_set = set(buckets)
+        by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in rows:
+            bucket = str(row["day"])
+            if gran != "day":
+                hour, minute = divmod(int(row["slot"]) * minutes, 60)
+                bucket += f" {hour:02d}:{minute:02d}"
+            if bucket not in bucket_set:
+                buckets.append(bucket)
+                bucket_set.add(bucket)
+            key = (str(row["provider"]), str(row["model"]))
+            entry = by_pair.setdefault(
+                key,
+                {
+                    "attempted": 0,
+                    "errors": 0,
+                    "categories": {
+                        "disconnect": 0,
+                        "stream_failed": 0,
+                        "http_5xx": 0,
+                        "rate_limited": 0,
+                        "other": 0,
+                    },
+                    "last_error_ts": None,
+                    "buckets": {},
+                },
+            )
+            attempted = int(row["attempted"] or 0)
+            errors = int(row["errors"] or 0)
+            categories = {
+                "disconnect": int(row["disconnect"] or 0),
+                "stream_failed": int(row["stream_failed"] or 0),
+                "http_5xx": int(row["http_5xx"] or 0),
+                "rate_limited": int(row["rate_limited"] or 0),
+            }
+            categories["other"] = max(
+                0, errors - sum(categories.values())
+            )
+            entry["attempted"] += attempted
+            entry["errors"] += errors
+            for name, value in categories.items():
+                entry["categories"][name] += value
+            last_error_ts = row["last_error_ts"]
+            if last_error_ts is not None and (
+                entry["last_error_ts"] is None
+                or float(last_error_ts) > entry["last_error_ts"]
+            ):
+                entry["last_error_ts"] = float(last_error_ts)
+            entry["buckets"][bucket] = {
+                "attempted": attempted,
+                "errors": errors,
+                "categories": categories,
+            }
+        buckets.sort()
+
+        pairs: list[dict[str, Any]] = []
+        total_attempted = 0
+        total_errors = 0
+        for (pair_provider, pair_model), entry in by_pair.items():
+            attempted = entry["attempted"]
+            errors = entry["errors"]
+            total_attempted += attempted
+            total_errors += errors
+            rates: list[float | None] = []
+            attempts: list[int] = []
+            counts: list[int] = []
+            bucket_categories: list[dict[str, int]] = []
+            for bucket in buckets:
+                bucket_data = entry["buckets"].get(bucket) or {}
+                bucket_attempted = int(bucket_data.get("attempted", 0))
+                bucket_errors = int(bucket_data.get("errors", 0))
+                bucket_categories.append(
+                    bucket_data.get("categories")
+                    or {
+                        "disconnect": 0,
+                        "stream_failed": 0,
+                        "http_5xx": 0,
+                        "rate_limited": 0,
+                        "other": 0,
+                    }
+                )
+                attempts.append(bucket_attempted)
+                counts.append(bucket_errors)
+                rates.append(
+                    round(bucket_errors / bucket_attempted * 100.0, 2)
+                    if bucket_attempted
+                    else None
+                )
+            pairs.append(
+                {
+                    "provider": pair_provider,
+                    "model": pair_model,
+                    "attempted": attempted,
+                    "errors": errors,
+                    "error_rate": round(
+                        (errors / attempted * 100.0) if attempted else 0.0,
+                        2,
+                    ),
+                    "categories": entry["categories"],
+                    "last_error_ts": entry["last_error_ts"],
+                    "rates": rates,
+                    "attempts": attempts,
+                    "counts": counts,
+                    "bucket_categories": bucket_categories,
+                }
+            )
+        pairs.sort(
+            key=lambda item: (-item["errors"], -item["error_rate"])
+        )
+        return {
+            **timeline,
+            "rows": pairs,
+            "total_attempted": total_attempted,
+            "total_errors": total_errors,
+            "error_rate": round(
+                (total_errors / total_attempted * 100.0)
+                if total_attempted
+                else 0.0,
+                2,
+            ),
         }
 
     def query_recent(
